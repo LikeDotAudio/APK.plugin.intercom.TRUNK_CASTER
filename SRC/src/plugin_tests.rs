@@ -227,3 +227,131 @@ fn a_retained_document_the_caster_does_not_hold_is_stale() {
     assert_eq!(stale, vec![old], "only the document nobody holds is erased, once");
     let _ = std::fs::remove_dir_all(root);
 }
+
+/// ROAD-3457: what a running fader puts on the broker, measured offline (no
+/// broker): the real shape and seed, the fader at 60×, one Ward-Beck remote
+/// hosting EVERY frame (an upper bound: the sim hosts the protocols it knows),
+/// the agent's own cadence (tick 250 ms, publish 1 s, views 5 s). Prints
+/// messages per wall second per family. Real time, so ignored:
+///   cargo test -p apkaudio-trunk_caster -- --ignored --nocapture bus_load
+#[test]
+#[ignore]
+fn bus_load_of_a_running_fader() {
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::sync::{Arc, Mutex};
+    let secs: u64 = std::env::var("APK_BUS_LOAD_S").ok().and_then(|v| v.parse().ok()).unwrap_or(60);
+    let s = crate::Settings::from_ini(crate::CONFIG_INI).unwrap();
+    let root = std::env::temp_dir().join(format!("apk-trunk-caster-load-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    crate::seed::lay(&root).unwrap();
+    let fader = root.join("TRUNK-SIMULATOR/fader.json");
+    let mut f: Value = serde_json::from_str(&std::fs::read_to_string(&fader).unwrap()).unwrap();
+    f["running"] = true.into();
+    // APK_BUS_LOAD_HOUR: the simulated hour to start at (the load follows the day; 19 = the Olympics peak).
+    if let Some(h) = std::env::var("APK_BUS_LOAD_HOUR").ok().and_then(|v| v.parse::<f64>().ok()) {
+        f["day"]["start_hour"] = h.into();
+    }
+    std::fs::write(&fader, f.to_string()).unwrap();
+    let mut rt = Runtime::boot(crate::sdk::folders::Layout::new(&root), s.shape, "test".into(), "HQ".into()).unwrap();
+    let base = 41_000 + (std::process::id() % 20_000) as u16;
+    let port = (0..20).map(|i| base + i).find(|p| rt.listen_wb(&format!("127.0.0.1:{p}")).is_ok()).unwrap();
+    let mut sock = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    for fr in &rt.state.frames {
+        writeln!(sock, "{}", trunk::Line::checkin("HQ", &fr.id, "now @load", 0).render()).unwrap();
+    }
+    let heard: Arc<Mutex<Vec<trunk::Line>>> = Arc::default();
+    {
+        let heard = heard.clone();
+        let reader = BufReader::new(sock.try_clone().unwrap());
+        std::thread::spawn(move || {
+            for l in reader.lines().map_while(Result::ok) {
+                if let Ok(l) = trunk::Line::parse(&l)
+                    && !l.is_checkin()
+                {
+                    heard.lock().unwrap().push(l);
+                }
+            }
+        });
+    }
+    let mut publisher = Publisher::default();
+    let mut views = crate::views::ViewPublisher::default();
+    let mut fam: BTreeMap<String, u64> = BTreeMap::new();
+    let mut moved: BTreeMap<String, u64> = BTreeMap::new();
+    let mut said: BTreeSet<String> = BTreeSet::new();
+    let (mut lines, mut line_batches, mut ack_batches, mut local) = (0u64, 0u64, 0u64, 0u64);
+    let mut warm = true;
+    let (start, mut last) = (Instant::now(), Instant::now());
+    let mut n = 0u64;
+    let mut measured_from = Instant::now();
+    while start.elapsed() < Duration::from_secs(secs + 5) {
+        let now = Instant::now();
+        rt.tick(now.duration_since(last).as_secs_f64()).unwrap();
+        last = now;
+        for p in Runtime::flush(rt.take_writes()) {
+            let _ = std::fs::remove_file(p);
+        }
+        std::thread::sleep(Duration::from_millis(15));
+        let got: Vec<trunk::Line> = std::mem::take(&mut *heard.lock().unwrap());
+        // The 5 s warm-up (boot, every frame's first documents) is not the steady load.
+        if warm && start.elapsed() >= Duration::from_secs(5) {
+            warm = false;
+            fam.clear();
+            moved.clear();
+            (lines, line_batches, ack_batches, local) = (0, 0, 0, 0);
+            measured_from = Instant::now();
+        }
+        // Each line went to its frame and, end to end, to its far frame too:
+        // one MQTT twin per delivery, one batch per frame per burst.
+        let mut frames: BTreeSet<&str> = BTreeSet::new();
+        let mut acked: BTreeSet<&str> = BTreeSet::new();
+        for l in &got {
+            lines += 1;
+            frames.insert(&l.frame);
+            if l.is_local() {
+                local += 1;
+                acked.insert(&l.frame);
+            } else {
+                frames.insert(&l.out_frame);
+            }
+        }
+        line_batches += frames.len() as u64;
+        ack_batches += acked.len() as u64;
+        if n.is_multiple_of(s.publish.as_millis() as u64 / s.tick.as_millis() as u64) {
+            for (t, body, _) in publisher.pass(&rt) {
+                let rest = t.trim_start_matches("APK.audio/System/Protocols/trunk/");
+                let key = if rest.starts_with("Event/") { rest.to_string() } else { rest.split('/').next().unwrap_or("").to_string() };
+                *fam.entry(key.clone()).or_default() += 1;
+                // How a document moved: first said, changed, or erased.
+                let how = if body.is_empty() { "erased" } else if said.insert(t.clone()) { "new" } else { "changed" };
+                if body.is_empty() {
+                    said.remove(&t);
+                }
+                *moved.entry(format!("{key} {how}")).or_default() += 1;
+            }
+        }
+        if n.is_multiple_of(s.views.as_millis() as u64 / s.tick.as_millis() as u64) {
+            *fam.entry("View/*".into()).or_default() += views.pass(&rt).len() as u64;
+        }
+        n += 1;
+        let spent = now.elapsed();
+        if spent < s.tick {
+            std::thread::sleep(s.tick - spent);
+        }
+    }
+    let wall = measured_from.elapsed().as_secs_f64();
+    let rate = |x: u64| x as f64 / wall;
+    let own: u64 = fam.values().sum();
+    println!("bus load over {wall:.0} s wall at {}× ({} frames, clock {}):", rt.fader.speed, rt.state.frames.len(), rt.clock());
+    for (k, v) in &fam {
+        println!("  caster trunk/{k:<14} {:>8.1} msg/s", rate(*v));
+    }
+    println!("  caster own total         {:>8.1} msg/s", rate(own));
+    for (k, v) in &moved {
+        println!("    {k:<24} {:>8.1} msg/s", rate(*v));
+    }
+    println!("  Ward-Beck deliveries     {:>8.1} lines/s ({:.1} local, acked)", rate(lines), rate(local));
+    println!("  …/line  per line (0.5.0) {:>8.1} msg/s   batched (0.6.0) {:>8.1} msg/s", rate(lines), rate(line_batches));
+    println!("  …/ack   per line (0.5.0) {:>8.1} msg/s   batched (0.6.0) {:>8.1} msg/s", rate(local), rate(ack_batches));
+    let _ = std::fs::remove_dir_all(root);
+}

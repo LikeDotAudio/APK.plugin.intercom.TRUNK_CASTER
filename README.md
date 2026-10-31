@@ -37,8 +37,8 @@ Every topic is under `APK.audio/System/Protocols/`. Payload shapes are in `contr
 | `trunk/View/Taps/{frame}`, `trunk/View/Capture/{id}` | yes, as above | one frame's tap strip (the gain on each closed crosspoint); one capture analysed (summary and hour / half-hour / quarter-hour buckets, no samples) |
 | `trunk/Event/{Crosspoint,Gpio,Label,Gain,Relay}` | no | what happened, once, in sequence order. Nothing old is sent at boot |
 | `trunk/outgoing/command` → `trunk/incoming/result` | no | the 21 verbs that replaced the old runtime's POST routes. A retained command is ignored |
-| `trunk_sim/{protocol}/Frame/{frame}/line` | no | the MQTT twin of each Ward-Beck line, caster → sim |
-| `trunk_sim/…/ack`, `…/reject`, `…/voice1`, `…/voice5` | no | read: acknowledgements and rejections are counted per remote frame, and voice chunks are reassembled |
+| `trunk_sim/{protocol}/Frame/{frame}/line` | no | the MQTT twins of the Ward-Beck lines, caster → sim, a batch per frame `{"lines": [...]}` (contracts 0.6.0): sent once the oldest line has waited `batch_ms` (100 ms) or at `batch_max` (200) lines; the last partial batch always goes |
+| `trunk_sim/…/ack`, `…/reject`, `…/voice1`, `…/voice5` | no | read: acknowledgements (a batch `{"acks": [...]}`, counted per line) and rejections are counted per remote frame, and voice chunks are reassembled |
 | `trunk_caster/Device/Caster/{site}/{field}` | no, restated every `restate_s` | the caster's own panel (`Gui/Panels/trunk_caster-Caster-<site>`) |
 | `trunk_caster/incoming/state`, `detail`, `api`, `selftest*` | runner's | `listening`; `detail` gives protocols → frames, trunks, connections, crosspoints, remote frames, Ward-Beck, MQTT twin, clock |
 

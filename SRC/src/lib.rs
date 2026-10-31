@@ -68,6 +68,10 @@ pub struct Settings {
     /// None: no Ward-Beck port.
     pub wb_port: Option<u16>,
     pub mqtt_twin: bool,
+    /// How long a twin waits to share a `…/line` message with its frame's next ones (contracts 0.6.0).
+    pub batch: Duration,
+    /// The most twins one `…/line` message carries.
+    pub batch_max: usize,
     pub voices: bool,
     pub publish: Duration,
     /// Between passes over the read-only views (`trunk/View/…`, views.rs).
@@ -110,7 +114,7 @@ impl Settings {
         };
         let known = [
             "state_dir", "site", "frames_per_protocol", "user_ports", "casters", "channels", "tick_ms", "wb_bind", "wb_port",
-            "mqtt_twin", "voices", "publish_ms", "views_ms", "restate_s",
+            "mqtt_twin", "batch_ms", "batch_max", "voices", "publish_ms", "views_ms", "restate_s",
         ];
         if let Some(k) = kv.keys().find(|k| !known.contains(&k.as_str()) && !RUNNER_KEYS.contains(&k.as_str())) {
             return Err(format!("config.ini declares {k}, which nothing reads"));
@@ -131,6 +135,10 @@ impl Settings {
         if tick_ms < 20 || publish_ms < 100 || views_ms < 1000 || restate_s == 0 {
             return Err("tick_ms ≥ 20, publish_ms ≥ 100, views_ms ≥ 1000 and restate_s ≥ 1, or the agent spins".into());
         }
+        let (batch_ms, batch_max) = (num("batch_ms")?, num("batch_max")? as usize);
+        if batch_ms == 0 || !(1..=apkaudio_contracts::trunk::BATCH_MAX).contains(&batch_max) {
+            return Err(format!("batch_ms must be above 0 and batch_max within 1–{}", apkaudio_contracts::trunk::BATCH_MAX));
+        }
         let wb_port = match get("wb_port")?.as_str() {
             "" => None,
             v => Some(v.parse::<u16>().map_err(|_| format!("wb_port = {v} is not a port"))?),
@@ -147,6 +155,8 @@ impl Settings {
             wb_bind: get("wb_bind")?,
             wb_port,
             mqtt_twin: flag("mqtt_twin")?,
+            batch: Duration::from_millis(batch_ms),
+            batch_max,
             voices: flag("voices")?,
             publish: Duration::from_millis(publish_ms),
             views: Duration::from_millis(views_ms),
@@ -192,6 +202,7 @@ mod tests {
         assert_eq!(s.wb_port, Some(7879));
         assert_eq!(s.shape.channels_per_trunk, 8);
         assert!(s.mqtt_twin && s.voices);
+        assert_eq!((s.batch, s.batch_max), (Duration::from_millis(100), 200));
     }
 
     #[test]
@@ -202,6 +213,8 @@ mod tests {
         assert!(Settings::from_ini(&bad).unwrap_err().contains("tick_ms"));
         let typo = CONFIG_INI.replace("tick_ms = 250", "tick_ms = 250\ntikc_ms = 9");
         assert!(Settings::from_ini(&typo).unwrap_err().contains("tikc_ms"));
+        let big = CONFIG_INI.replace("batch_max = 200", "batch_max = 501");
+        assert!(Settings::from_ini(&big).unwrap_err().contains("batch_max"));
         let none = CONFIG_INI.replace("wb_port = 7879", "wb_port =");
         assert_eq!(Settings::from_ini(&none).unwrap().wb_port, None);
     }

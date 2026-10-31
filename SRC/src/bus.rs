@@ -247,7 +247,7 @@ pub fn run(s: &Settings, mqtt_host: &str, mqtt_port: u16) {
             Err(e) => eprintln!("⚠️  [TRUNK_CASTER] Ward-Beck port not opened on {addr}: {e}"),
         }
         if s.mqtt_twin {
-            rt.hub.attach_mqtt(&broker, &format!("apkaudio-trunk-caster-wb-{}", std::process::id()));
+            rt.hub.attach_mqtt(&broker, &format!("apkaudio-trunk-caster-wb-{}", std::process::id()), s.batch, s.batch_max);
         }
     }
     if s.voices {
