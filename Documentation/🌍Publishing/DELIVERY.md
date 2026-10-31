@@ -4,11 +4,13 @@
 
 | | |
 |---|---|
-| **Image** | `apk-plugins:local`, built once for every plugin by `PODS/POD.THICK/DISCOVERY.Engine/Docker/Dockerfile` (target `plugins`) |
+| **Image** | `apk-plugins:local`, built once for every plugin by `PODS/POD.THICK/DISCOVERY.Engine/Docker/Dockerfile` (target `plugins`). The manuals and starting configuration are inside the binary (`build.rs`), not separate image layers |
 | **Binary** | `/usr/local/bin/apk-trunk_caster` |
-| **Started by** | the engine's `Docker/docker-compose.yml` `include:` list, profile `intercom` |
-| **Repository** | its own (private) GitHub repository, a submodule at `PODS/POD.THICK/PLUGINS/PLUGIN.TRUNK_CASTER` |
-| **CI** | every push: `LikeDotAudio/APK.plugin.SDK` `plugin-ci.yml` — `cargo test` and `clippy` on `SRC/` alone, the api-shape check, `docker compose config` |
+| **State** | named volume `apk-audio-trunk-state` → `/var/lib/apkaudio/trunk`: the `TRUNK-*` folders. Delete the volume to start from the seed again |
+| **Started by** | the engine's `Docker/docker-compose.yml` `include:` list, profile `intercom` (`raise = compose`) |
+| **Repository** | its own GitHub repository, a submodule at `PODS/POD.THICK/PLUGINS/PLUGIN.TRUNK_CASTER` |
+| **CI** | every push: `LikeDotAudio/APK.plugin.SDK` `plugin-ci.yml` — fails standalone until an SDK publish carries the `trunk` contract (0.4.0) |
+| **Works with** | PLUGIN.TRUNK_SIM, which hosts the frames over Ward-Beck and the MQTT twin, and the Intercom soft apps, which read the `trunk` documents |
 
 Build and start it on this node:
 
@@ -16,3 +18,6 @@ Build and start it on this node:
 docker compose -f 'PODS/POD.THICK/DISCOVERY.Engine/Docker/docker-compose.yml' --profile build build
 COMPOSE_PROFILES=intercom docker compose -f 'PODS/POD.THICK/DISCOVERY.Engine/Docker/docker-compose.yml' up -d
 ```
+
+Port 7879 must be free when it starts. If something else holds it, the caster logs
+`Ward-Beck port not opened` and runs without the wire, and `detail` says `Ward-Beck (off)`.

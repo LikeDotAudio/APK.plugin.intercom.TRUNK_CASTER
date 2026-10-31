@@ -5,4 +5,4 @@
 //! `outgoing/selftest_run` through `self_test::self_test_json`, keeps the health
 //! file and stops cleanly on SIGTERM; `run_trunk_caster_agent` is the rest.
 
-apk_plugin_runner::main!(token = "trunk_caster", lib = apkaudio_trunk_caster, run = [run_trunk_caster_agent]);
+apk_plugin_runner::main!(token = "trunk_caster", lib = apkaudio_trunk_caster, run = [run_trunk_caster_agent], panels = [trunk_caster]);

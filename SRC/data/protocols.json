@@ -1,0 +1,25 @@
+{
+  "$comment": "The protocol identities a KNOWN PROTOCOLS folder name resolves to (protocol.rs canonicalize). DATA, not code: a new protocol is a row here and a folder of manuals under data/seed/KNOWN PROTOCOLS. `prefix: true` means the folder name may carry a flavour after the alias (2-Wire-Encore, 2-Wire-TW). Folders starting TRUNK- are never protocols. A folder matching no row is still kept, as family `other`, named after itself.",
+  "protocols": [
+    {"alias": "2-wire", "prefix": true, "id": "2-wire", "name": "2-Wire", "family": "analog-audio"},
+    {"alias": "4-wire", "id": "4-wire", "name": "4-Wire", "family": "analog-audio"},
+    {"alias": "dante", "id": "dante", "name": "Dante", "family": "audio-over-ip"},
+    {"alias": "aes67", "id": "aes67", "name": "AES67", "family": "audio-over-ip"},
+    {"alias": "livewire", "id": "livewire", "name": "Livewire", "family": "audio-over-ip"},
+    {"alias": "omneo", "id": "omneo", "name": "OMNEO", "family": "audio-over-ip"},
+    {"alias": "rvon", "id": "rvon", "name": "RVON", "family": "audio-over-ip"},
+    {"alias": "ivc-32-ip", "id": "ivc-32", "name": "IVC-32 IP", "family": "audio-over-ip"},
+    {"alias": "sip", "id": "sip", "name": "SIP", "family": "telephony"},
+    {"alias": "gpio", "id": "gpio", "name": "GPIO", "family": "control"},
+    {"alias": "snmp", "id": "snmp", "name": "SNMP", "family": "control"},
+    {"alias": "freespeak-dect", "id": "freespeak-dect", "name": "FreeSpeak DECT", "family": "wireless"},
+    {"alias": "bolero-dect", "id": "bolero-dect", "name": "Bolero DECT", "family": "wireless"},
+    {"alias": "tetra", "id": "tetra", "name": "TETRA", "family": "wireless"},
+    {"alias": "smpte-2110", "id": "smpte-2110", "name": "SMPTE ST 2110", "family": "media-transport"},
+    {"alias": "mediornet", "id": "mediornet", "name": "MediorNet", "family": "media-transport"},
+    {"alias": "helixnet", "id": "helixnet", "name": "HelixNet", "family": "other"},
+    {"alias": "audiocom", "id": "audiocom", "name": "Audiocom", "family": "other"},
+    {"alias": "omega clearcom", "id": "omega", "name": "Omega", "family": "other"},
+    {"alias": "crosspoint-line", "id": "wardbeck-line", "name": "Ward-Beck Line", "family": "control"}
+  ]
+}

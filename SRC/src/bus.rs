@@ -1,0 +1,333 @@
+// Part of the APK.audio project — http://APK.audio — made by Anthony Kuzub
+// MIT Licence. Free, for everyone, for ever. Full text in LICENSE at the root.
+//! The caster on the bus: boot, the tick loop, commands in, state out.
+//!
+//! WHAT REPLACED THE PAGES. The old runtime rendered its state as HTML and
+//! streamed it down a WebSocket. Here the same state is the `trunk`
+//! contract's RETAINED documents — one per frame, trunk, connection, frame's
+//! crosspoints, booking, site and relay binding — compared on every pass
+//! with what was last sent, so only a change goes out, and a thing that left
+//! is erased with a zero-length retained payload. What happened (crosspoint
+//! deltas, GPIO, labels, gains, relay events) goes out once, unretained, as
+//! an event, in sequence order.
+//!
+//! WHAT A DOCUMENT LEAVES OUT. `endpoint` (the bus is the endpoint, contract)
+//! and `seconds_since_last_connection`, which changes every second and would
+//! make every frame "changed" on every pass; `last_connection.unix` carries it.
+
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use apkaudio_contracts::trunk;
+use rumqttc::QoS;
+use serde_json::Value;
+
+use crate::runtime::Runtime;
+use crate::sdk::folders::Layout;
+use crate::{Settings, self_test};
+
+/// One publication: (topic, payload, retained).
+pub type Publication = (String, Vec<u8>, bool);
+
+/// What was last said, so a pass sends only what changed.
+#[derive(Default)]
+pub struct Publisher {
+    retained: HashMap<String, String>,
+    seq: BTreeMap<&'static str, u64>,
+}
+
+fn doc<T: serde::Serialize>(t: &T) -> Option<String> {
+    serde_json::to_string(t).ok()
+}
+
+impl Publisher {
+    /// Every retained document the runtime implies now, keyed by topic.
+    pub fn documents(rt: &Runtime) -> BTreeMap<String, String> {
+        let mut out = BTreeMap::new();
+        let mut put = |topic: Result<(String, bool), apkaudio_contracts::topics::TopicError>, body: Option<String>| {
+            if let (Ok((t, _)), Some(b)) = (topic, body) {
+                out.insert(t, b);
+            }
+        };
+        for mut f in rt.advertisements() {
+            f.endpoint = None;
+            f.seconds_since_last_connection = None;
+            f.advertised_at = String::new();
+            let mut v = serde_json::to_value(&f).unwrap_or(Value::Null);
+            if let Some(m) = v.as_object_mut() {
+                m.remove("endpoint");
+                m.remove("seconds_since_last_connection");
+            }
+            put(trunk::frame_topic(&f.id), Some(v.to_string()));
+        }
+        for t in &rt.state.trunks {
+            put(trunk::trunk_topic(&t.id), doc(t));
+        }
+        for c in &rt.state.connections {
+            put(trunk::connection_topic(&c.id), doc(c));
+        }
+        // Crosspoints: each frame's closed set, whole.
+        let mut by_frame: BTreeMap<&str, Vec<&crate::sdk::Crosspoint>> = BTreeMap::new();
+        for x in &rt.crosspoints.current {
+            by_frame.entry(x.frame.as_str()).or_default().push(x);
+        }
+        for (frame, mut xs) in by_frame {
+            xs.sort_by(|a, b| (&a.input, &a.output).cmp(&(&b.input, &b.output)));
+            let closed: Vec<Value> =
+                xs.iter().map(|x| serde_json::json!({"input": x.input, "output": x.output, "connection": x.connection})).collect();
+            let body = serde_json::json!({"frame": frame, "closed": closed});
+            put(trunk::crosspoints_topic(frame), Some(body.to_string()));
+        }
+        for b in &rt.bookings.list {
+            put(trunk::booking_topic(&b.id), doc(b));
+        }
+        for s in &rt.sites.sites {
+            put(trunk::site_topic(&s.slug), doc(s));
+        }
+        for m in &rt.relay.matrices {
+            for b in m.bindings.values() {
+                put(trunk::relay_binding_topic(&b.matrix, b.port), doc(b));
+            }
+        }
+        out
+    }
+
+    /// The changes since the last pass: new and changed documents (the
+    /// crosspoint document gains `seq` and `at` only when it changed), erased
+    /// ones, and every event newer than the last one sent.
+    pub fn pass(&mut self, rt: &Runtime) -> Vec<Publication> {
+        let mut out = Vec::new();
+        let now = Self::documents(rt);
+        let gone: Vec<String> = self.retained.keys().filter(|t| !now.contains_key(*t)).cloned().collect();
+        for t in gone {
+            self.retained.remove(&t);
+            out.push((t, Vec::new(), true));
+        }
+        let xp_seq = rt.crosspoints.seq;
+        let at = crate::util::now_iso();
+        for (t, body) in now {
+            if self.retained.get(&t) == Some(&body) {
+                continue;
+            }
+            let mut sent = body.clone();
+            if t.contains("/Crosspoint/")
+                && let Ok(Value::Object(mut m)) = serde_json::from_str::<Value>(&body)
+            {
+                m.insert("seq".into(), xp_seq.into());
+                m.insert("at".into(), at.clone().into());
+                sent = Value::Object(m).to_string();
+            } else if t.contains("/Device/Frame/")
+                && let Ok(Value::Object(mut m)) = serde_json::from_str::<Value>(&body)
+            {
+                m.insert("advertised_at".into(), at.clone().into());
+                sent = Value::Object(m).to_string();
+            }
+            self.retained.insert(t.clone(), body);
+            out.push((t, sent.into_bytes(), true));
+        }
+        self.events(rt, &mut out);
+        out
+    }
+
+    fn events(&mut self, rt: &Runtime, out: &mut Vec<Publication>) {
+        let mut emit = |kind: &'static str, items: Vec<(u64, Option<String>)>| {
+            let Ok((topic, _)) = trunk::event_topic(kind) else { return };
+            let last = self.seq.get(kind).copied();
+            let mut high = last.unwrap_or(0);
+            for (seq, body) in items {
+                // The first pass after boot sends nothing old: events are news.
+                if last.is_some_and(|l| seq > l)
+                    && let Some(b) = body
+                {
+                    out.push((topic.clone(), b.into_bytes(), false));
+                }
+                high = high.max(seq);
+            }
+            self.seq.insert(kind, high);
+        };
+        emit("Crosspoint", rt.crosspoints.recent.iter().map(|e| (e.seq, doc(e))).collect());
+        emit("Gpio", rt.recent_gpio.iter().map(|e| (e.seq, doc(e))).collect());
+        emit("Label", rt.recent_labels.iter().map(|e| (e.seq, doc(e))).collect());
+        emit("Gain", rt.recent_gains.iter().map(|e| (e.seq, doc(e))).collect());
+        emit("Relay", rt.recent_relay_events.iter().map(|e| (e.seq, doc(e))).collect());
+    }
+}
+
+/// The caster's own panel: one device, `trunk_caster/Device/Caster/<site>/<field>`.
+pub fn panel_leaves(rt: &Runtime, site: &str) -> Vec<Publication> {
+    let key = trunk::slugify(site);
+    let key = if key.is_empty() { "caster".to_string() } else { key };
+    let remotes = rt.remote_list();
+    let fields: Vec<(&str, String)> = vec![
+        ("last_online", "-1".into()),
+        ("model", "Trunk-Caster".into()),
+        ("name", site.to_string()),
+        ("protocols", rt.repertoire.protocols.len().to_string()),
+        ("frames", rt.state.frames.len().to_string()),
+        ("trunks", rt.state.trunks.len().to_string()),
+        ("connections", rt.state.connections.len().to_string()),
+        ("crosspoints", rt.crosspoints.current.len().to_string()),
+        ("bookings", rt.bookings.list.len().to_string()),
+        ("remote_frames", remotes.len().to_string()),
+        ("wardbeck", rt.wb_endpoint.clone().unwrap_or_else(|| "off".into())),
+        ("clock", rt.clock()),
+        ("speed", format!("{}", rt.fader.speed)),
+        ("running", rt.fader.running.to_string()),
+        ("granted", rt.state.counters.granted.to_string()),
+        ("denied", rt.state.counters.denied.to_string()),
+    ];
+    fields
+        .into_iter()
+        .filter_map(|(f, v)| {
+            apkaudio_contracts::topics::protocols(self_test::MODULE, &["Device", "Caster", &key, f])
+                .ok()
+                .map(|t| (t, v.into_bytes(), false))
+        })
+        .collect()
+}
+
+/// One line for `incoming/detail`: what the caster is doing, honestly.
+pub fn detail(rt: &Runtime, twin: bool) -> String {
+    format!(
+        "{} protocols → {} frames; {} trunks, {} connections, {} crosspoints closed; {} remote frames on Ward-Beck {}; MQTT twin {}; clock {}",
+        rt.repertoire.protocols.len(),
+        rt.state.frames.len(),
+        rt.state.trunks.len(),
+        rt.state.connections.len(),
+        rt.crosspoints.current.len(),
+        rt.remote_list().len(),
+        rt.wb_endpoint.clone().unwrap_or_else(|| "(off)".into()),
+        if twin { "on" } else { "off" },
+        rt.clock(),
+    )
+}
+
+/// Boot the runtime on the state volume.
+pub fn boot(s: &Settings) -> Result<Runtime, String> {
+    let root = std::path::PathBuf::from(&s.state_dir);
+    std::fs::create_dir_all(&root).map_err(|e| format!("state_dir {}: {e}", root.display()))?;
+    let (written, kept) = crate::seed::lay(&root).map_err(|e| format!("seed onto {}: {e}", root.display()))?;
+    eprintln!("🌱 [TRUNK_CASTER] seed laid on {}: {written} written, {kept} operator file(s) kept", root.display());
+    let endpoint = apkaudio_contracts::trunk::caster_wildcard();
+    Runtime::boot(Layout::new(root), s.shape, endpoint, s.site.clone()).map_err(|e| format!("boot: {e}"))
+}
+
+/// The agent's whole life. Blocking.
+pub fn run(s: &Settings, mqtt_host: &str, mqtt_port: u16) {
+    let mut rt = match boot(s) {
+        Ok(rt) => rt,
+        Err(why) => {
+            eprintln!("🛑 [TRUNK_CASTER] {why}");
+            return;
+        }
+    };
+    let broker = format!("{mqtt_host}:{mqtt_port}");
+    if let Some(port) = s.wb_port {
+        let addr = format!("{}:{port}", s.wb_bind);
+        match rt.listen_wb(&addr) {
+            Ok(()) => eprintln!("📞 [TRUNK_CASTER] Ward-Beck port open on {addr}"),
+            Err(e) => eprintln!("⚠️  [TRUNK_CASTER] Ward-Beck port not opened on {addr}: {e}"),
+        }
+        if s.mqtt_twin {
+            rt.hub.attach_mqtt(&broker, &format!("apkaudio-trunk-caster-wb-{}", std::process::id()));
+        }
+    }
+    if s.voices {
+        crate::voices::Voices::listen(&rt.voices, &broker, &format!("apkaudio-trunk-caster-voice-{}", std::process::id()));
+    }
+    let rt = Arc::new(Mutex::new(rt));
+
+    // The bus connection: commands in, documents and results out.
+    let mut options = rumqttc::MqttOptions::new(format!("apkaudio-trunk-caster-{}", std::process::id()), mqtt_host, mqtt_port);
+    options.set_keep_alive(Duration::from_secs(30));
+    options.set_max_packet_size(1 << 20, 1 << 20);
+    if let Some((u, p)) = apkaudio_contracts::broker_auth::credentials() {
+        options.set_credentials(u, p);
+    }
+    let (client, mut connection) = rumqttc::Client::new(options, 4096);
+    let (command_topic, _) = trunk::command_topic();
+    let (result_topic, _) = trunk::result_topic();
+    let resend = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    {
+        let (client, rt, resend) = (client.clone(), rt.clone(), resend.clone());
+        let command_topic = command_topic.clone();
+        std::thread::spawn(move || {
+            for event in connection.iter() {
+                match event {
+                    Ok(rumqttc::Event::Incoming(rumqttc::Packet::ConnAck(_))) => {
+                        let _ = client.try_subscribe(command_topic.clone(), QoS::AtLeastOnce);
+                        // A new session: say every retained document again.
+                        resend.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    Ok(rumqttc::Event::Incoming(rumqttc::Packet::Publish(p))) if p.topic == command_topic => {
+                        // A retained command is a stale order, not a request.
+                        if p.retain {
+                            continue;
+                        }
+                        let answer = {
+                            let mut rt = rt.lock().unwrap_or_else(|e| e.into_inner());
+                            crate::command::answer(&mut rt, &p.payload)
+                        };
+                        let _ = client.try_publish(result_topic.clone(), QoS::AtLeastOnce, false, answer.into_bytes());
+                    }
+                    Ok(_) => {}
+                    Err(_) => std::thread::sleep(Duration::from_secs(2)),
+                }
+            }
+        });
+    }
+
+    let mut publisher = Publisher::default();
+    let (mut last, mut last_publish, mut last_restate) = (Instant::now(), Instant::now() - s.publish, Instant::now() - s.restate);
+    loop {
+        let now = Instant::now();
+        let dt = now.duration_since(last).as_secs_f64();
+        last = now;
+        let writes = {
+            let mut g = rt.lock().unwrap_or_else(|e| e.into_inner());
+            if let Err(e) = g.tick(dt) {
+                eprintln!("⚠️  [TRUNK_CASTER] tick: {e}");
+            }
+            g.take_writes()
+        };
+        // Disk I/O with the lock released, as the old run loop did.
+        for p in Runtime::flush(writes) {
+            let _ = std::fs::remove_file(p);
+        }
+        if resend.swap(false, std::sync::atomic::Ordering::Relaxed) {
+            publisher.retained.clear();
+        }
+        if last_publish.elapsed() >= s.publish {
+            last_publish = Instant::now();
+            let out = {
+                let g = rt.lock().unwrap_or_else(|e| e.into_inner());
+                publisher.pass(&g)
+            };
+            for (t, body, retain) in out {
+                let _ = client.try_publish(t, if retain { QoS::AtLeastOnce } else { QoS::AtMostOnce }, retain, body);
+            }
+        }
+        if last_restate.elapsed() >= s.restate {
+            last_restate = Instant::now();
+            let (detail, panel) = {
+                let g = rt.lock().unwrap_or_else(|e| e.into_inner());
+                (detail(&g, s.mqtt_twin), panel_leaves(&g, &s.site))
+            };
+            let state = apkaudio_contracts::agent_state::AgentReport::listening(self_test::MODULE, &detail)
+                .and_then(|r| r.publications())
+                .unwrap_or_default();
+            for (t, payload, retain) in state {
+                let _ = client.try_publish(t, QoS::AtMostOnce, retain, payload);
+            }
+            for (t, body, retain) in panel {
+                let _ = client.try_publish(t, QoS::AtMostOnce, retain, body);
+            }
+        }
+        apk_plugin_runner::tick();
+        let spent = now.elapsed();
+        if spent < s.tick {
+            std::thread::sleep(s.tick - spent);
+        }
+    }
+}

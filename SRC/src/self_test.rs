@@ -66,8 +66,62 @@ pub fn self_test(depth: Depth) -> Report {
         "every tunable this agent reads is declared in config.ini and valid",
         crate::Settings::from_ini(CONFIG_INI).map(|_| ()),
     ));
+    report.record(Check::from_result(
+        "protocol_table_and_seed_are_baked",
+        Depth::Own,
+        "data/protocols.json parses and the seed carries the manuals and the starting configuration",
+        baked_data(),
+    ));
+    report.record(Check::from_result(
+        "contract_topics_build",
+        Depth::Own,
+        "every trunk document, event and the command/result pair address a legal topic",
+        contract_topics(),
+    ));
+    report.record(Check::from_result(
+        "state_volume_is_writable",
+        Depth::Device,
+        "state_dir exists and a file can be written and removed there",
+        state_volume(),
+    ));
 
     report
+}
+
+fn baked_data() -> Result<(), String> {
+    if !crate::protocol::is_known("Dante") || !crate::protocol::is_known("2-Wire-Encore") {
+        return Err("data/protocols.json did not parse or lost its rows".into());
+    }
+    let (total, manuals) = crate::seed::census();
+    if manuals == 0 || total <= manuals {
+        return Err(format!("the seed holds {total} files, {manuals} manuals"));
+    }
+    Ok(())
+}
+
+fn contract_topics() -> Result<(), String> {
+    use apkaudio_contracts::trunk as t;
+    let e = |x: apkaudio_contracts::topics::TopicError| format!("{x:?}");
+    t::frame_topic("dante-01").map_err(e)?;
+    t::trunk_topic("trunk-00001").map_err(e)?;
+    t::connection_topic("sim-1-0001").map_err(e)?;
+    t::crosspoints_topic("dante-01").map_err(e)?;
+    t::booking_topic("sbk-00001").map_err(e)?;
+    t::site_topic("new-york").map_err(e)?;
+    t::relay_binding_topic("relay-a", 1).map_err(e)?;
+    for k in t::EVENT_KINDS {
+        t::event_topic(k).map_err(e)?;
+    }
+    t::line_topic("dante", "dante-01").map_err(e)?;
+    let _ = (t::command_topic(), t::result_topic());
+    Ok(())
+}
+
+fn state_volume() -> Result<(), String> {
+    let s = crate::Settings::load()?;
+    let probe = std::path::Path::new(&s.state_dir).join(".selftest-probe");
+    std::fs::write(&probe, b"ok").map_err(|e| format!("{}: {e}", probe.display()))?;
+    std::fs::remove_file(&probe).map_err(|e| format!("{}: {e}", probe.display()))
 }
 
 /// The four self-test topics, built. An error here is a module name that

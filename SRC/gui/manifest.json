@@ -1,0 +1,11 @@
+{
+  "_note": {
+    "_": "This key is not a family. Keys beginning with _ are notes.",
+    "shape": "device_path Caster/+: the caster itself (…/trunk_caster/Device/Caster/<site>/<field>) presents one panel. Frames, trunks and connections are the `trunk` contract's documents under …/trunk/, read by the Intercom soft apps, without a panel each (there are hundreds)."
+  },
+  "trunk_caster": {
+    "tab": "9_Trunk_Caster",
+    "tree": "7_Device_Consoles",
+    "device_path": "Caster/+"
+  }
+}

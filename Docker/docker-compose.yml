@@ -1,13 +1,12 @@
-# PLUGIN.TRUNK_CASTER — one container, one binary (apk-trunk_caster) from the shared
-# plugin image. Made from PODS/POD.THICK/PLUGINS/_template by
-# PODS/POD.manager/MANAGER.Docktor/K8/new-plugin.sh (PLAN-3411.01).
+# PLUGIN.TRUNK_CASTER — Trunk-Caster's caster on the bus (ROAD-3440). One
+# container, one binary (apk-trunk_caster) from the shared plugin image.
 #     COMPOSE_PROFILES=intercom docker compose -f 'PODS/POD.THICK/PLUGINS/PLUGIN.TRUNK_CASTER/Docker/docker-compose.yml' up -d
 # Normally started with the other plugins, by node role:
 #     COMPOSE_PROFILES=intercom docker compose -f 'PODS/POD.THICK/DISCOVERY.Engine/Docker/docker-compose.yml' up -d
 # The image, the capability floor (cap_drop: ALL, read-only), the broker
 # variables and the healthcheck are the base service in
 # DISCOVERY.Engine/Docker/plugin-base.yml; this file says only what is THIS
-# plugin's. Add a capability with cap_add only for a named reason.
+# plugin's. No capability is added: the Ward-Beck port (7879) is above 1024.
 
 # ONE PROJECT WITH THE REST (`apk-audio`), so the plugins clump with the node.
 name: apk-audio
@@ -15,6 +14,11 @@ name: apk-audio
 # IN THE POD: the discovery engine's compose file must `include:` this one, and
 # DockTor's K8/plugin-includes.sh fails when it does not (PLAN-3395.01).
 x-apk-plugin: true
+
+# THE TWO SHARED VOLUMES (apk-audio-logs, apk-audio-mac-lookup-cache) are
+# declared once, in the engine's plugin-volumes.yml — not copied here.
+include:
+  - path: "../../../DISCOVERY.Engine/Docker/plugin-volumes.yml"
 
 services:
   trunk_caster:
@@ -25,23 +29,24 @@ services:
     # WHAT THIS IS, said by the container itself (PLAN-3409.01): DockTor reads
     # these with docker inspect, so its purpose and endpoint panes keep no list.
     labels:
-      audio.apk.purpose: "TRUNK_CASTER — say in one line what this plugin finds or does"
-      audio.apk.purpose.what: "apk-trunk_caster on host networking: what it listens to or asks, and what it publishes."
-      audio.apk.purpose.why: "What would go unseen or undone without it."
+      audio.apk.purpose: "Trunk-Caster — the intercom trunk broker"
+      audio.apk.purpose.what: "apk-trunk_caster on host networking: advertises a frame per protocol, routes any-to-any calls over trunks between casters, keeps the crosspoints, bookings and relay, and publishes them as the `trunk` contract (APK.audio/System/Protocols/trunk/…); answers trunk/outgoing/command; Ward-Beck TCP port 7879 for frames and simulators, with each line's MQTT twin on the APK broker."
+      audio.apk.purpose.why: "It is the one place an intercom call between any two protocols is granted, trunked and shown; without it the Intercom soft apps and the frame simulators have nothing to talk to."
+      audio.apk.endpoint.1: "tcp 0.0.0.0:7879 Ward-Beck crosspoint lines (CHECKIN, CLOSE/OPEN)"
     command: ["apk-trunk_caster"]
     # The node role that starts it. A service without a profile would start on
     # every node (plugin-includes.sh refuses that).
     profiles: [intercom]
+    volumes:
+      # THE CASTER'S STATE: the TRUNK-* folders (routing state, crosspoint
+      # log, bookings, users, runs) and the manuals laid from the baked seed.
+      # The root is read-only; this is the one writable place it keeps.
+      - type: volume
+        source: trunk-state
+        target: /var/lib/apkaudio/trunk
 
-# Declared exactly as plugin-base.yml declares them: include: refuses one
-# resource declared two ways (plugin-includes.sh `drift`).
 volumes:
-  apk-audio-logs:
-    name: apk-audio-logs
-    driver: local
-    driver_opts:
-      type: none
-      o: bind
-      device: "${APKAUDIO_REPO:-${PWD}}/Documentation/LOGS"
-  mac-lookup-cache:
-    name: apk-audio-mac-lookup-cache
+  # THIS PLUGIN'S OWN VOLUME (the image creates /var/lib/apkaudio/trunk owned
+  # by 1000, so a fresh volume is seeded writable).
+  trunk-state:
+    name: apk-audio-trunk-state

@@ -1,32 +1,80 @@
 # APK:plugin:TRUNK_CASTER
 
-One line: what this plugin finds or does, and on which wire.
+Trunk-Caster's caster on the APK plugin SDK (ROAD-3440). It advertises a frame of user ports and
+casters for every protocol found in its manuals. It routes any-to-any intercom calls over trunks
+between casters, directly or via up to three hops, and keeps the crosspoints, bookings, port
+labels, gains, GPIO and the local relay. All of it is published as the `trunk` contract
+(`contracts/TRUNK.md`). Real frames and the simulators (PLUGIN.TRUNK_SIM) connect on the
+Ward-Beck TCP port, and every line is sent twice for double validation: once down that port and
+once as its MQTT twin.
 
 **Wiki:** [Documentation/README.md](Documentation/README.md) — principles, architecture, delivery.
 
 | | |
 |---|---|
 | **Recipe** | `Docker/docker-compose.yml` — no Dockerfile: it runs a binary from the shared plugin image built by `PODS/POD.THICK/DISCOVERY.Engine/Docker/Dockerfile`, extending `plugin-host` in `DISCOVERY.Engine/Docker/plugin-base.yml` |
-| **Source** | `SRC/` — crate `apkaudio-trunk_caster`, a member of the `DISCOVERY.Engine/SRC` workspace (as `members/PLUGIN.TRUNK_CASTER`) that also builds from this repository alone; bin `apk-trunk_caster` (`apk_plugin_runner::main!(token = "trunk_caster", run = [run_trunk_caster_agent])`) |
-| **Container** | `Plugin-TRUNK_CASTER`, command `apk-trunk_caster` |
-| **Profile** | `intercom` |
-| **Network** | host |
-| **Capability** | none (`cap_drop: ALL` from the base) |
-| **Talks to** | the broker |
-| **Bus token** | `trunk_caster` |
-| **CI** | `.github/workflows/ci.yml` → `LikeDotAudio/APK.plugin.SDK` `plugin-ci.yml` (cargo test + clippy alone, api shape, compose config) |
+| **Source** | `SRC/` — crate `apkaudio-trunk_caster`, a member of the `DISCOVERY.Engine/SRC` workspace (as `members/PLUGIN.TRUNK_CASTER`); bin `apk-trunk_caster` (`main!(token = "trunk_caster", run = [run_trunk_caster_agent], panels = [trunk_caster])`). The caster's logic is the Trunk-Caster runtime's, ported from `PODS/POD.THICK/INTERCOM.Caster/SRC/RUST-RUNTIME` (kept there as the reference) |
+| **Container** | `Plugin-TRUNK_CASTER`, command `apk-trunk_caster`; state on the named volume `apk-audio-trunk-state` at `/var/lib/apkaudio/trunk` |
+| **Profile** | `intercom` (`raise = compose`) |
+| **Network** | host — the Ward-Beck port `0.0.0.0:7879` (`wb_bind`, `wb_port`) |
+| **Capability** | none (`cap_drop: ALL` from the base); 7879 is above 1024 |
+| **Talks to** | the broker; frames and simulators on TCP 7879 |
+| **Bus token** | `trunk_caster` for the runner's own leaves and the caster panel. The documents it serves are the `trunk` family (`serves = trunk`) |
+| **CI** | `.github/workflows/ci.yml` → `LikeDotAudio/APK.plugin.SDK` `plugin-ci.yml@sdk-v0.9` (cargo test + clippy alone, api shape, compose config). Until an SDK publish carries `trunk` (contract 0.4.0), standalone CI cannot build. In the monorepo it builds through the engine's `[patch]` |
 
-## Made from the template
+## On the bus
 
-`PODS/POD.manager/MANAGER.Docktor/K8/new-plugin.sh TRUNK_CASTER intercom` copied
-`PODS/POD.THICK/PLUGINS/_template` here (PLAN-3411.01). What it gives, Generation B from the first line:
+Every topic is under `APK.audio/System/Protocols/`. Payload shapes are in `contracts/TRUNK.md`.
 
-* `SRC/src/bin/apk-trunk_caster.rs` — the whole `main`: the runner connects with a last will,
-  publishes `config.ini` and `incoming/api` retained, answers `outgoing/selftest_run`, keeps the
-  health file and stops on SIGTERM.
-* `SRC/src/lib.rs` — `run_trunk_caster_agent`: says `listening` and restates it every `restate_s`.
-  Replace its loop with the real work; keep `apk_plugin_runner::tick()` in it.
-* `SRC/src/self_test.rs` — the self test every crate answers; add this plugin's own checks.
-* `SRC/config.ini` — one key, `restate_s`. Declare a key only where a named function reads it.
+| Topic | Retained | What |
+|---|---|---|
+| `trunk/Device/Frame/{frame}` | yes | the frame's advertisement: protocol, site, casters (free, or trunked to a peer frame), port names and 6/8/16 labels, live ports, last connection. Leaves out `endpoint` and `seconds_since_last_connection` |
+| `trunk/Trunk/{trunk}` | yes | a link between a caster on frame A and a caster on frame B, its capacity, its connections and its end gains |
+| `trunk/Connection/{id}` | yes | one call: who, from/to frame and port, `direct` or `via`, its hops, its lease and park state |
+| `trunk/Crosspoint/{frame}` | yes | the frame's closed crosspoints (`U<nn>`/`C<n>`), whole, with `seq` and `at` |
+| `trunk/Booking/{id}`, `trunk/Site/{slug}`, `trunk/Relay/{matrix}/{port}` | yes | bookings, the sites of `TRUNK-GLOBAL/sites.json`, relay bindings |
+| `trunk/Event/{Crosspoint,Gpio,Label,Gain,Relay}` | no | what happened, once, in sequence order. Nothing old is sent at boot |
+| `trunk/outgoing/command` → `trunk/incoming/result` | no | the 21 verbs that replaced the old runtime's POST routes. A retained command is ignored |
+| `trunk_sim/{protocol}/Frame/{frame}/line` | no | the MQTT twin of each Ward-Beck line, caster → sim |
+| `trunk_sim/…/ack`, `…/reject`, `…/voice1`, `…/voice5` | no | read: acknowledgements and rejections are counted per remote frame, and voice chunks are reassembled |
+| `trunk_caster/Device/Caster/{site}/{field}` | no, restated every `restate_s` | the caster's own panel (`Gui/Panels/trunk_caster-Caster-<site>`) |
+| `trunk_caster/incoming/state`, `detail`, `api`, `selftest*` | runner's | `listening`; `detail` gives protocols → frames, trunks, connections, crosspoints, remote frames, Ward-Beck, MQTT twin, clock |
 
-Edit this README, the labels in the compose file and the three wiki pages before the first release.
+A thing that leaves is erased with a zero-length retained payload. On each pass (`publish_ms`,
+1 s) a document is compared with what was last sent, and only changes go out.
+
+## The simulation is off by default
+
+The seed's `TRUNK-SIMULATOR/fader.json` has `"running": false`. Run with the Trunk-Caster demo
+fader (speed 60×, 600 calls per minute), the caster put **about 2,700 messages a second** on the
+broker in a measured run on 2026-10-31. That is every trunk, connection and crosspoint document
+changing at simulated speed, and the bus's `mqtt-store` records all of it. Start the load
+deliberately:
+
+```sh
+mosquitto_pub -t APK.audio/System/Protocols/trunk/outgoing/command \
+  -m '{"id":"go","verb":"fader_quick","args":{"running":true,"speed":1}}'
+```
+
+The fader is the operator's file on the volume, so a volume made by an older image keeps its own
+`running`.
+
+## Run, test
+
+```sh
+cd PODS/POD.THICK/DISCOVERY.Engine/SRC
+cargo test -p apkaudio-trunk_caster          # 50: routing, crosspoints, trends, labels, voice, commands, publisher, WB loopback
+cargo clippy -p apkaudio-trunk_caster --no-deps --all-targets -- -D warnings
+mosquitto_pub -t APK.audio/System/Protocols/trunk/outgoing/command \
+  -m '{"id":"1","verb":"connect","args":{"who":"Me","from":"auckland-02","to":"san-francisco-02"}}'
+mosquitto_sub -t APK.audio/System/Protocols/trunk/incoming/result -v
+```
+
+Self test over the bus: publish `engaged` (retained) to `trunk_caster/outgoing/selftest`, then
+`all` to `trunk_caster/outgoing/selftest_run`. At `Own` depth it checks the config, the mailbox,
+the protocol table, the seed and the contract topics. At `Device` depth it checks that the state
+volume can be written.
+
+---
+
+*© 2026 — Written & Maintained by Anthony P. Kuzub. MIT Licence.*

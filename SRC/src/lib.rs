@@ -1,18 +1,50 @@
 // Part of the APK.audio project — http://APK.audio — made by Anthony Kuzub
 // MIT Licence. Free, for everyone, for ever. Full text in LICENSE at the root.
-//! apkaudio-trunk_caster — made from PODS/POD.THICK/PLUGINS/_template.
+//! apkaudio-trunk_caster — Trunk-Caster's caster, on the APK plugin SDK (ROAD-3440).
 //!
-//! GENERATION B FROM THE FIRST LINE (DISCOVERY.Engine/SRC/Cargo.toml lists the
-//! six signals): the house types from `apkaudio-contracts`, `rumqttc` for the
-//! bus, `src/<noun>.rs` modules, a lean `config.ini`, a self test, edition 2024.
+//! WHAT CAME ACROSS. The caster's logic is the Trunk-Caster runtime's own
+//! (`INTERCOM.Caster/SRC/RUST-RUNTIME`, kept there as the reference):
+//! `runtime`, `routing`, `crosspoints`, `wb`, `voices`, `discover`, `protocol`,
+//! `frame`, `bookings`, `relay`, `trends`, `recorder`, `report`, `users`,
+//! `analyzer`, `snmp`, `util`, and the SDK's model under `sdk/`. Its state is
+//! still the TRUNK-* folders, now on the state volume.
 //!
-//! What it does today is the least an agent does: say it is listening, and
-//! keep saying so. Replace `run_trunk_caster_agent`'s loop with the real work;
-//! keep the `tick()` in it, which is what arms the runner's stall detection.
+//! WHAT WAS REPLACED. Its HTTP server, WebSocket, server-rendered pages and
+//! file-drop interface are gone; `bus.rs` puts the same state on the bus as
+//! the `trunk` contract's retained documents and events, and `command.rs`
+//! answers the 21 verbs that were its POST routes. Its own MQTT client is
+//! `sdk/mqtt.rs` on rumqttc and the APK broker. The protocol table is data
+//! (`data/protocols.json`), and the manuals and starting configuration are
+//! baked from `data/seed/` (`seed.rs`) and laid onto the volume at boot.
+//!
+//! WHAT IS KEPT AS A WIRE. The Ward-Beck TCP port (`wb_port`, 7879): real
+//! frames and the simulators check in there, and every line goes down it
+//! *and* its MQTT twin, as Trunk-Caster designed (double validation).
 
 use std::time::Duration;
 
+pub mod bus;
+pub mod command;
+pub mod sdk;
+pub mod seed;
 pub mod self_test;
+
+mod analyzer;
+mod bookings;
+mod crosspoints;
+mod discover;
+mod frame;
+mod protocol;
+mod recorder;
+mod relay;
+mod routing;
+pub mod runtime;
+mod snmp;
+mod trends;
+mod users;
+mod util;
+mod voices;
+mod wb;
 
 /// The compiled-in config.ini — a self test and the agent read the same text.
 pub const CONFIG_INI: &str = include_str!("../config.ini");
@@ -20,41 +52,114 @@ pub const CONFIG_INI: &str = include_str!("../config.ini");
 /// Every tunable this agent reads, from `[trunk_caster]` in config.ini.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Settings {
+    pub state_dir: String,
+    pub site: String,
+    pub shape: sdk::Shape,
+    pub tick: Duration,
+    pub wb_bind: String,
+    /// None: no Ward-Beck port.
+    pub wb_port: Option<u16>,
+    pub mqtt_twin: bool,
+    pub voices: bool,
+    pub publish: Duration,
     pub restate: Duration,
 }
 
+/// The keys the runner reads from this section, not this crate.
+const RUNNER_KEYS: [&str; 3] = ["raise", "serves", "panels_expire_after_s"];
+
 impl Settings {
     /// Parse `[trunk_caster]` out of an ini text. A missing or malformed key is
-    /// named, and the error says which, rather than a value guessed.
+    /// named rather than a value guessed; an unknown key is refused, so a typo
+    /// in the file is not silently a default.
     pub fn from_ini(text: &str) -> Result<Settings, String> {
         let mut in_section = false;
-        let mut restate_s = None;
+        let mut kv = std::collections::BTreeMap::new();
         for line in text.lines().map(str::trim) {
             if line.starts_with('[') {
                 in_section = line == format!("[{}]", self_test::MODULE);
                 continue;
             }
-            if !in_section || line.starts_with(';') || line.starts_with('#') {
+            if !in_section || line.is_empty() || line.starts_with(';') || line.starts_with('#') {
                 continue;
             }
-            if let Some((key, value)) = line.split_once('=')
-                && key.trim() == "restate_s"
-            {
-                let value = value.trim();
-                restate_s = Some(value.parse::<u64>().map_err(|_| format!("restate_s = {value} is not whole seconds"))?);
+            let Some((k, v)) = line.split_once('=') else { return Err(format!("not a key = value line: {line}")) };
+            kv.insert(k.trim().to_string(), v.trim().to_string());
+        }
+        let get = |k: &str| kv.get(k).cloned().ok_or_else(|| format!("config.ini declares no {k}"));
+        let num = |k: &str| -> Result<u64, String> {
+            let v = get(k)?;
+            v.parse::<u64>().map_err(|_| format!("{k} = {v} is not a whole number"))
+        };
+        let flag = |k: &str| -> Result<bool, String> {
+            match get(k)?.as_str() {
+                "on" | "true" | "yes" | "1" => Ok(true),
+                "off" | "false" | "no" | "0" => Ok(false),
+                v => Err(format!("{k} = {v} is not on/off")),
             }
+        };
+        let known = [
+            "state_dir", "site", "frames_per_protocol", "user_ports", "casters", "channels", "tick_ms", "wb_bind", "wb_port",
+            "mqtt_twin", "voices", "publish_ms", "restate_s",
+        ];
+        if let Some(k) = kv.keys().find(|k| !known.contains(&k.as_str()) && !RUNNER_KEYS.contains(&k.as_str())) {
+            return Err(format!("config.ini declares {k}, which nothing reads"));
         }
-        let restate_s = restate_s.ok_or("config.ini declares no restate_s")?;
-        if restate_s == 0 {
-            return Err("restate_s = 0 would restate in a busy loop".into());
+        let shape = sdk::Shape {
+            frames_per_protocol: num("frames_per_protocol")? as usize,
+            user_ports: num("user_ports")? as usize,
+            casters_per_frame: num("casters")? as usize,
+            channels_per_trunk: num("channels")? as usize,
+        };
+        if shape.frames_per_protocol == 0 || shape.user_ports == 0 || shape.casters_per_frame == 0 || shape.channels_per_trunk == 0 {
+            return Err("frames_per_protocol, user_ports, casters and channels must all be at least 1".into());
         }
-        Ok(Settings { restate: Duration::from_secs(restate_s) })
+        let tick_ms = num("tick_ms")?;
+        let publish_ms = num("publish_ms")?;
+        let restate_s = num("restate_s")?;
+        if tick_ms < 20 || publish_ms < 100 || restate_s == 0 {
+            return Err("tick_ms ≥ 20, publish_ms ≥ 100 and restate_s ≥ 1, or the agent spins".into());
+        }
+        let wb_port = match get("wb_port")?.as_str() {
+            "" => None,
+            v => Some(v.parse::<u16>().map_err(|_| format!("wb_port = {v} is not a port"))?),
+        };
+        let site = get("site")?;
+        if site.is_empty() {
+            return Err("site is empty".into());
+        }
+        Ok(Settings {
+            state_dir: get("state_dir")?,
+            site,
+            shape,
+            tick: Duration::from_millis(tick_ms),
+            wb_bind: get("wb_bind")?,
+            wb_port,
+            mqtt_twin: flag("mqtt_twin")?,
+            voices: flag("voices")?,
+            publish: Duration::from_millis(publish_ms),
+            restate: Duration::from_secs(restate_s),
+        })
+    }
+
+    /// The compiled-in file with the environment laid over it
+    /// (`APK_TRUNK_STATE_DIR`, `APK_TRUNK_SITE`).
+    pub fn load() -> Result<Settings, String> {
+        let mut s = Settings::from_ini(CONFIG_INI)?;
+        let env = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
+        if let Some(v) = env("APK_TRUNK_STATE_DIR") {
+            s.state_dir = v;
+        }
+        if let Some(v) = env("APK_TRUNK_SITE") {
+            s.site = v;
+        }
+        Ok(s)
     }
 }
 
 /// The agent: blocking, run on its own thread by the runner.
 pub fn run_trunk_caster_agent(mqtt_host: &str, mqtt_port: u16) {
-    let settings = match Settings::from_ini(CONFIG_INI) {
+    let settings = match Settings::load() {
         Ok(s) => s,
         Err(why) => {
             // The compiled-in file is wrong: a build defect, said once, loudly.
@@ -62,39 +167,7 @@ pub fn run_trunk_caster_agent(mqtt_host: &str, mqtt_port: u16) {
             return;
         }
     };
-    let client_id = format!("apkaudio-trunk_caster-{}", std::process::id());
-    let mut options = rumqttc::MqttOptions::new(client_id, mqtt_host, mqtt_port);
-    options.set_keep_alive(Duration::from_secs(30));
-    if let Some((username, password)) = apkaudio_contracts::broker_auth::credentials() {
-        options.set_credentials(username, password);
-    }
-    let (client, mut connection) = rumqttc::Client::new(options, 64);
-    std::thread::spawn(move || {
-        apkaudio_contracts::broker_backoff::drain(
-            self_test::MODULE,
-            connection.iter(),
-            |e| matches!(e, rumqttc::ConnectionError::ConnectionRefused(_)),
-            |_| {},
-        );
-    });
-
-    let detail = "template agent: nothing to do yet";
-    let state = apkaudio_contracts::agent_state::AgentReport::listening(self_test::MODULE, detail)
-        .and_then(|report| report.publications());
-    let state = match state {
-        Ok(entries) => entries,
-        Err(e) => {
-            eprintln!("⚠️  [TRUNK_CASTER] agent state not publishable: {e:?}");
-            Vec::new()
-        }
-    };
-    loop {
-        for (topic, payload, retain) in &state {
-            let _ = client.publish(topic.clone(), rumqttc::QoS::AtMostOnce, *retain, payload.clone());
-        }
-        apk_plugin_runner::tick();
-        std::thread::sleep(settings.restate);
-    }
+    bus::run(&settings, mqtt_host, mqtt_port);
 }
 
 #[cfg(test)]
@@ -103,13 +176,30 @@ mod tests {
 
     #[test]
     fn the_compiled_in_config_parses() {
-        assert_eq!(Settings::from_ini(CONFIG_INI).map(|s| s.restate), Ok(Duration::from_secs(30)));
+        let s = Settings::from_ini(CONFIG_INI).unwrap();
+        assert_eq!(s.wb_port, Some(7879));
+        assert_eq!(s.shape.channels_per_trunk, 8);
+        assert!(s.mqtt_twin && s.voices);
     }
 
     #[test]
-    fn a_missing_or_wrong_tunable_is_named_not_guessed() {
-        assert!(Settings::from_ini("[trunk_caster]\n").unwrap_err().contains("restate_s"));
-        assert!(Settings::from_ini("[trunk_caster]\nrestate_s = soon\n").unwrap_err().contains("restate_s"));
-        assert!(Settings::from_ini("[trunk_caster]\nrestate_s = 0\n").is_err());
+    fn a_missing_wrong_or_unknown_tunable_is_named_not_guessed() {
+        let base = CONFIG_INI.replace("tick_ms = 250", "");
+        assert!(Settings::from_ini(&base).unwrap_err().contains("tick_ms"));
+        let bad = CONFIG_INI.replace("tick_ms = 250", "tick_ms = soon");
+        assert!(Settings::from_ini(&bad).unwrap_err().contains("tick_ms"));
+        let typo = CONFIG_INI.replace("tick_ms = 250", "tick_ms = 250\ntikc_ms = 9");
+        assert!(Settings::from_ini(&typo).unwrap_err().contains("tikc_ms"));
+        let none = CONFIG_INI.replace("wb_port = 7879", "wb_port =");
+        assert_eq!(Settings::from_ini(&none).unwrap().wb_port, None);
+    }
+
+    #[test]
+    fn the_runner_keys_are_left_to_the_runner() {
+        assert!(CONFIG_INI.contains("raise = compose") && CONFIG_INI.contains("serves = trunk"));
+        assert!(Settings::from_ini(CONFIG_INI).is_ok());
     }
 }
+
+#[cfg(test)]
+mod plugin_tests;
