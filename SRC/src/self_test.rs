@@ -113,6 +113,8 @@ fn contract_topics() -> Result<(), String> {
         t::event_topic(k).map_err(e)?;
     }
     t::line_topic("dante", "dante-01").map_err(e)?;
+    t::protocol_line_topic("dante").map_err(e)?;
+    t::protocol_ack_topic("dante").map_err(e)?;
     let _ = (t::command_topic(), t::result_topic());
     Ok(())
 }

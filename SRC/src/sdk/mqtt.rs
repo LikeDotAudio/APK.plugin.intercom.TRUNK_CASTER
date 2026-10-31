@@ -16,9 +16,20 @@ use std::time::Duration;
 
 use apkaudio_contracts::trunk;
 
-/// The caster → sim twin of a Ward-Beck line.
+/// The caster → sim twin of a Ward-Beck line, per frame (contracts 0.6.0; no longer written).
 pub fn line_topic(protocol: &str, frame: &str) -> String {
     trunk::line_topic(protocol, frame).map(|t| t.0).unwrap_or_default()
+}
+
+/// The caster → sim twins of a protocol's frames, one batch per flush (contracts 0.7.0).
+pub fn protocol_line_topic(protocol: &str) -> String {
+    trunk::protocol_line_topic(protocol).map(|t| t.0).unwrap_or_default()
+}
+
+/// The filter for one protocol-level leaf of every simulator: `…/trunk_sim/+/Frames/<leaf>`.
+pub fn protocol_filter(leaf: &str) -> String {
+    let all = trunk::sim_wildcard(None).unwrap_or_default();
+    format!("{}+/{}/{leaf}", all.trim_end_matches('#'), trunk::PROTOCOL_LEVEL)
 }
 
 /// The filter for one leaf (`ack`, `reject`, `voice1`, `voice5`) of every sim frame.
@@ -146,6 +157,8 @@ mod tests {
     fn the_twin_topics_are_the_contracts() {
         assert_eq!(line_topic("dante", "dante-01"), "APK.audio/System/Protocols/trunk_sim/dante/Frame/dante-01/line");
         assert_eq!(leaf_filter("ack"), "APK.audio/System/Protocols/trunk_sim/+/Frame/+/ack");
+        assert_eq!(protocol_line_topic("dante"), "APK.audio/System/Protocols/trunk_sim/dante/Frames/line");
+        assert_eq!(protocol_filter("ack"), "APK.audio/System/Protocols/trunk_sim/+/Frames/ack");
         assert_eq!(
             parse_topic("APK.audio/System/Protocols/trunk_sim/dante/Frame/dante-01/reject"),
             Some(("dante".into(), "dante-01".into(), "reject".into()))

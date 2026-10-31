@@ -12,12 +12,15 @@
 //!   is also published to MQTT. The remote applies a line only when both
 //!   copies agree, then acks over MQTT too; lone copies come back as
 //!   rejects. See `crate::sdk::mqtt`.
-//! * Since contracts 0.6.0 (ROAD-3457) the MQTT copies travel in BATCHES: a
-//!   frame's twins collect in a `trunk::Batcher` and leave as one
-//!   `{"lines": [...]}` message once the oldest has waited `batch_ms`, or at
-//!   once at `batch_max`; a flusher thread checks every few milliseconds, so
-//!   the final partial batch always goes. Acks arrive batched the same way and
-//!   are counted per line.
+//! * Since contracts 0.6.0 (ROAD-3457) the MQTT copies travel in BATCHES, and
+//!   since 0.7.0 (ROAD-3467) one batch per PROTOCOL: every frame's twins of a
+//!   protocol collect in a `trunk::Batcher` as (frame, line) and leave as one
+//!   `trunk_sim/{protocol}/Frames/line` message `{"lines": {"<frame>": [...]}}`
+//!   once the oldest has waited `batch_ms`, or at once at `batch_max` entries;
+//!   a flusher thread checks every few milliseconds, so the final partial batch
+//!   always goes. Acks arrive batched the same way (`…/Frames/ack`) and are
+//!   counted per line, onto their frame; a 0.6.0 sim's per-frame
+//!   `…/Frame/{frame}/ack` is still read for one release.
 
 use crate::util;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -48,9 +51,9 @@ struct HubState {
     next_id: u64,
     /// The parallel transport, when a broker is configured.
     mqtt: Option<mqtt::Link>,
-    /// The twins waiting for their frame's batch to be due (contracts 0.6.0).
-    /// Present exactly when the parallel transport is on.
-    twins: Option<Batcher>,
+    /// The twins waiting for their protocol's batch to be due, as (frame, line)
+    /// (contracts 0.7.0). Present exactly when the parallel transport is on.
+    twins: Option<Batcher<(String, String)>>,
     /// Ack payloads that were not a batch (counted, never a panic).
     bad_acks: u64,
     /// Frame id → protocol, for MQTT topics.
@@ -81,10 +84,10 @@ pub enum Event {
 
 impl Hub {
     /// Run MQTT in parallel with the Ward-Beck port: publish every line to
-    /// `broker`, batched per frame (`window`, `cap`), and listen for the
-    /// remotes' acks and rejects.
+    /// `broker`, batched per protocol (`window`, `cap`), and listen for the
+    /// remotes' acks (per protocol, and a 0.6.0 sim's per frame) and rejects.
     pub fn attach_mqtt(&self, broker: &str, client_id: &str, window: Duration, cap: usize) {
-        let filters = vec![mqtt::leaf_filter("ack"), mqtt::leaf_filter("reject")];
+        let filters = vec![mqtt::protocol_filter("ack"), mqtt::leaf_filter("ack"), mqtt::leaf_filter("reject")];
         let link = mqtt::Link::start(broker, client_id, filters);
         {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -111,12 +114,12 @@ impl Hub {
         Self::publish_batches(&st, due)
     }
 
-    fn publish_batches(st: &HubState, batches: Vec<(String, Vec<String>)>) -> usize {
+    fn publish_batches(st: &HubState, batches: Vec<(String, Vec<(String, String)>)>) -> usize {
         let Some(link) = &st.mqtt else { return 0 };
         let mut n = 0;
-        for (topic, lines) in batches {
-            if !lines.is_empty() {
-                link.publish(&topic, &trunk::render_line_batch(&lines));
+        for (topic, entries) in batches {
+            if !entries.is_empty() {
+                link.publish(&topic, &trunk::render_protocol_line_batch(&trunk::by_frame(entries)));
                 n += 1;
             }
         }
@@ -127,13 +130,14 @@ impl Hub {
         self.state.lock().ok()?.mqtt.as_ref().map(|l| l.stats())
     }
 
-    /// Add a line's MQTT copy for `frame` to the frame's batch; a batch that
-    /// reached the cap goes at once, the rest when the flusher finds it due.
+    /// Add a line's MQTT copy for `frame` to its protocol's batch, under the
+    /// frame; a batch that reached the cap goes at once, the rest when the
+    /// flusher finds it due.
     fn publish(st: &mut HubState, frame: &str, line: &Line) {
         let Some(proto) = st.protocol_of.get(frame) else { return };
-        let topic = mqtt::line_topic(proto, frame);
+        let topic = mqtt::protocol_line_topic(proto);
         let Some(twins) = st.twins.as_mut() else { return };
-        if let Some(full) = twins.push(&topic, line.to_string(), Instant::now()) {
+        if let Some(full) = twins.push(&topic, (frame.to_string(), line.to_string()), Instant::now()) {
             Self::publish_batches(st, vec![full]);
         }
     }
@@ -274,13 +278,35 @@ impl Hub {
     }
 
     /// What came back over the parallel transport: acks (a batch, counted per
-    /// line) and rejects (one per message), onto the remote frames.
+    /// line onto its frame) and rejects (one per message), onto the remote frames.
     fn wire(st: &mut HubState, remotes: &mut Remotes, msgs: Vec<(String, String)>) {
         for (topic, payload) in msgs {
+            // A protocol's batch of acks (contracts 0.7.0): every frame's, counted onto it.
+            if let Some((protocol, leaf)) = trunk::parse_sim_protocol_topic(&topic) {
+                if leaf != "ack" {
+                    continue;
+                }
+                match trunk::parse_protocol_ack_batch(&payload) {
+                    Ok(by) => {
+                        for (frame, acks) in by {
+                            if let Some(r) = remotes.frames.get_mut(&frame) {
+                                r.mqtt_acks += acks.len() as u64;
+                            }
+                        }
+                    }
+                    Err(why) => {
+                        st.bad_acks += 1;
+                        if st.bad_acks <= 20 || st.bad_acks.is_multiple_of(100) {
+                            eprintln!("remote {protocol}: ack batch refused (#{}) {why}", st.bad_acks);
+                        }
+                    }
+                }
+                continue;
+            }
             let Some((_, frame, kind)) = mqtt::parse_topic(&topic) else { continue };
             let Some(r) = remotes.frames.get_mut(&frame) else { continue };
             match kind.as_str() {
-                // A batch of acks (contracts 0.6.0): one per applied line.
+                // A 0.6.0 sim's per-frame batch of acks: one per applied line.
                 "ack" => match trunk::parse_ack_batch(&payload) {
                     Ok(acks) => r.mqtt_acks += acks.len() as u64,
                     Err(why) => {
@@ -363,32 +389,42 @@ mod tests {
     fn twinning(window_ms: u64, cap: usize) -> HubState {
         let mut st = HubState { twins: Some(Batcher::new(Duration::from_millis(window_ms), cap)), ..Default::default() };
         st.protocol_of.insert("dante-01".into(), "dante".into());
+        st.protocol_of.insert("dante-02".into(), "dante".into());
         st.protocol_of.insert("sip-02".into(), "sip".into());
         st
     }
 
-    /// ROAD-3457 / contracts 0.6.0: N lines to one frame inside one window are
-    /// ONE `…/line` message carrying the N lines in TCP order, per frame.
+    /// ROAD-3467 / contracts 0.7.0: lines to several frames of one protocol
+    /// inside one window are ONE `…/Frames/line` message, each frame's lines
+    /// under it in TCP order; another protocol is another message.
     #[test]
-    fn a_frames_twins_in_one_window_are_one_batch() {
+    fn a_protocols_twins_in_one_window_are_one_batch() {
         let mut st = twinning(100, 200);
         let t0 = Instant::now();
-        let (a, b): (Vec<Line>, Vec<Line>) = ((0..37).map(|n| line(n, "dante-01")).collect(), (0..5).map(|n| line(n, "sip-02")).collect());
-        for l in &a {
+        let a: Vec<Line> = (0..37).map(|n| line(n, "dante-01")).collect();
+        let a2: Vec<Line> = (0..4).map(|n| line(n, "dante-02")).collect();
+        let b: Vec<Line> = (0..5).map(|n| line(n, "sip-02")).collect();
+        // Interleaved across the two dante frames, as the runtime sends them.
+        for (i, l) in a.iter().enumerate() {
             Hub::publish(&mut st, "dante-01", l);
+            if let Some(l2) = a2.get(i) {
+                Hub::publish(&mut st, "dante-02", l2);
+            }
         }
         for l in &b {
             Hub::publish(&mut st, "sip-02", l);
         }
         let twins = st.twins.as_mut().unwrap();
-        assert_eq!(twins.pending(), 42, "nothing leaves before the window");
+        assert_eq!(twins.pending(), 46, "nothing leaves before the window");
         let mut due = twins.due(t0 + Duration::from_millis(150));
         due.sort();
-        assert_eq!(due.len(), 2, "one message per frame");
+        assert_eq!(due.len(), 2, "one message per protocol");
         let (ta, la) = &due[0];
-        assert_eq!(ta, &mqtt::line_topic("dante", "dante-01"));
-        let back = trunk::parse_line_batch(&trunk::render_line_batch(la)).unwrap();
-        assert_eq!(back, a.iter().map(Line::to_string).collect::<Vec<_>>(), "every line, in order");
+        assert_eq!(ta, &mqtt::protocol_line_topic("dante"));
+        let back = trunk::parse_protocol_line_batch(&trunk::render_protocol_line_batch(&trunk::by_frame(la.clone()))).unwrap();
+        assert_eq!(back["dante-01"], a.iter().map(Line::to_string).collect::<Vec<_>>(), "every line of dante-01, in order");
+        assert_eq!(back["dante-02"], a2.iter().map(Line::to_string).collect::<Vec<_>>(), "and dante-02's, under its own frame");
+        assert_eq!(due[1].0, mqtt::protocol_line_topic("sip"));
         assert_eq!(due[1].1.len(), 5);
         assert_eq!(twins.pending(), 0);
     }
@@ -406,7 +442,8 @@ mod tests {
         assert_eq!(st.twins.as_mut().unwrap().drain()[0].1.len(), 5, "the final partial batch is kept for the flush");
     }
 
-    /// Acks come back batched and are counted per line; a broken batch counts nothing.
+    /// Acks come back batched and are counted per line onto their frame — a
+    /// 0.7.0 protocol batch and a 0.6.0 per-frame one; a broken batch counts nothing.
     #[test]
     fn acks_are_counted_per_line_inside_a_batch() {
         let mut st = twinning(100, 200);
@@ -437,5 +474,11 @@ mod tests {
         assert_eq!(r.mqtt_acks, 13, "12 in the batch, plus a 0.5.0 bare ack");
         assert_eq!(r.rejects, 1);
         assert_eq!(st.bad_acks, 1);
+        // 0.7.0: one protocol message, acks for dante-01 and a frame nobody hosts.
+        let by: std::collections::BTreeMap<String, Vec<String>> = [("dante-01".to_string(), acks[..5].to_vec()), ("dante-99".to_string(), acks[..2].to_vec())].into();
+        let ptopic = trunk::protocol_ack_topic("dante").unwrap().0;
+        Hub::wire(&mut st, &mut remotes, vec![(ptopic.clone(), trunk::render_protocol_ack_batch(&by)), (ptopic, "{\"acks\":{}}".into())]);
+        assert_eq!(remotes.frames["dante-01"].mqtt_acks, 18, "five more, onto their frame");
+        assert_eq!(st.bad_acks, 2);
     }
 }

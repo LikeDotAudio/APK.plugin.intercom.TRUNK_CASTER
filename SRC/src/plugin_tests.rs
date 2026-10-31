@@ -240,6 +240,10 @@ fn bus_load_of_a_running_fader() {
     use std::collections::{BTreeMap, BTreeSet};
     use std::sync::{Arc, Mutex};
     let secs: u64 = std::env::var("APK_BUS_LOAD_S").ok().and_then(|v| v.parse().ok()).unwrap_or(60);
+    // APK_BUS_LOAD_WARM_S: wall seconds run before the measurement starts (default 5). The load
+    // grows with what a running day has accumulated (parked lines, leases, trunks), so a busy hour
+    // is measured after the fader has run into it: start 10, warm 300 = measure 15:00-16:00.
+    let warm_s: u64 = std::env::var("APK_BUS_LOAD_WARM_S").ok().and_then(|v| v.parse().ok()).unwrap_or(5);
     let s = crate::Settings::from_ini(crate::CONFIG_INI).unwrap();
     let root = std::env::temp_dir().join(format!("apk-trunk-caster-load-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
@@ -280,11 +284,29 @@ fn bus_load_of_a_running_fader() {
     let mut moved: BTreeMap<String, u64> = BTreeMap::new();
     let mut said: BTreeSet<String> = BTreeSet::new();
     let (mut lines, mut line_batches, mut ack_batches, mut local) = (0u64, 0u64, 0u64, 0u64);
+    // Per protocol (contracts 0.7.0): one message per protocol per flush.
+    let (mut line_proto, mut ack_proto) = (0u64, 0u64);
+    // The sim's SimFrame state, modelled: a frame is dirty when it applied a
+    // line (a local one), and every frame at each check-in (checkin_s = 20);
+    // per frame (0.6.0) each dirty frame once a second, per protocol (0.7.0)
+    // each protocol with a dirty frame once a second.
+    let (mut state_frame, mut state_proto) = (0u64, 0u64);
+    let mut dirty: BTreeSet<String> = BTreeSet::new();
+    let mut last_state = Instant::now();
+    let mut last_checkin = Instant::now();
+    let protocol_of: BTreeMap<String, String> = rt.state.frames.iter().map(|f| (f.id.clone(), f.protocol.clone())).collect();
+    let n_protocols = protocol_of.values().collect::<BTreeSet<_>>().len() as u64;
+    // Which top-level fields made a retained document "changed".
+    let mut prev: std::collections::HashMap<String, Value> = Default::default();
+    let mut fields: BTreeMap<String, u64> = BTreeMap::new();
+    // How long a document lived between its first word and its erasure, in passes.
+    let mut born: std::collections::HashMap<String, Instant> = Default::default();
+    let mut lifetimes: BTreeMap<String, u64> = BTreeMap::new();
     let mut warm = true;
     let (start, mut last) = (Instant::now(), Instant::now());
     let mut n = 0u64;
     let mut measured_from = Instant::now();
-    while start.elapsed() < Duration::from_secs(secs + 5) {
+    while start.elapsed() < Duration::from_secs(secs + warm_s) {
         let now = Instant::now();
         rt.tick(now.duration_since(last).as_secs_f64()).unwrap();
         last = now;
@@ -294,11 +316,14 @@ fn bus_load_of_a_running_fader() {
         std::thread::sleep(Duration::from_millis(15));
         let got: Vec<trunk::Line> = std::mem::take(&mut *heard.lock().unwrap());
         // The 5 s warm-up (boot, every frame's first documents) is not the steady load.
-        if warm && start.elapsed() >= Duration::from_secs(5) {
+        if warm && start.elapsed() >= Duration::from_secs(warm_s) {
             warm = false;
             fam.clear();
             moved.clear();
             (lines, line_batches, ack_batches, local) = (0, 0, 0, 0);
+            (line_proto, ack_proto, state_frame, state_proto) = (0, 0, 0, 0);
+            fields.clear();
+            lifetimes.clear();
             measured_from = Instant::now();
         }
         // Each line went to its frame and, end to end, to its far frame too:
@@ -317,6 +342,19 @@ fn bus_load_of_a_running_fader() {
         }
         line_batches += frames.len() as u64;
         ack_batches += acked.len() as u64;
+        line_proto += frames.iter().filter_map(|f| protocol_of.get(*f)).collect::<BTreeSet<_>>().len() as u64;
+        ack_proto += acked.iter().filter_map(|f| protocol_of.get(*f)).collect::<BTreeSet<_>>().len() as u64;
+        dirty.extend(acked.iter().map(|f| f.to_string()));
+        if last_checkin.elapsed() >= Duration::from_secs(20) {
+            last_checkin = Instant::now();
+            dirty.extend(protocol_of.keys().cloned());
+        }
+        if last_state.elapsed() >= Duration::from_secs(1) {
+            last_state = Instant::now();
+            state_frame += dirty.len() as u64;
+            state_proto += dirty.iter().filter_map(|f| protocol_of.get(f)).collect::<BTreeSet<_>>().len() as u64;
+            dirty.clear();
+        }
         if n.is_multiple_of(s.publish.as_millis() as u64 / s.tick.as_millis() as u64) {
             for (t, body, _) in publisher.pass(&rt) {
                 let rest = t.trim_start_matches("APK.audio/System/Protocols/trunk/");
@@ -324,8 +362,29 @@ fn bus_load_of_a_running_fader() {
                 *fam.entry(key.clone()).or_default() += 1;
                 // How a document moved: first said, changed, or erased.
                 let how = if body.is_empty() { "erased" } else if said.insert(t.clone()) { "new" } else { "changed" };
+                if how == "new" {
+                    born.insert(t.clone(), Instant::now());
+                } else if how == "erased"
+                    && let Some(b) = born.remove(&t)
+                {
+                    let secs = b.elapsed().as_secs_f64().round() as u64;
+                    let bucket = match secs { 0..=1 => "1", 2 => "2", 3 => "3", 4..=5 => "4-5", 6..=10 => "6-10", _ => ">10" };
+                    *lifetimes.entry(format!("{key} lived {bucket:>4} s")).or_default() += 1;
+                }
                 if body.is_empty() {
                     said.remove(&t);
+                    prev.remove(&t);
+                } else if let Ok(v) = serde_json::from_slice::<Value>(&body) {
+                    if how == "changed"
+                        && let (Some(a), Some(b)) = (prev.get(&t).and_then(Value::as_object), v.as_object())
+                    {
+                        for (k, x) in b {
+                            if a.get(k) != Some(x) {
+                                *fields.entry(format!("{key}.{k}")).or_default() += 1;
+                            }
+                        }
+                    }
+                    prev.insert(t.clone(), v);
                 }
                 *moved.entry(format!("{key} {how}")).or_default() += 1;
             }
@@ -342,7 +401,7 @@ fn bus_load_of_a_running_fader() {
     let wall = measured_from.elapsed().as_secs_f64();
     let rate = |x: u64| x as f64 / wall;
     let own: u64 = fam.values().sum();
-    println!("bus load over {wall:.0} s wall at {}× ({} frames, clock {}):", rt.fader.speed, rt.state.frames.len(), rt.clock());
+    println!("bus load over {wall:.0} s wall at {}× ({} frames, clock {} at the end, {} connections live):", rt.fader.speed, rt.state.frames.len(), rt.clock(), rt.state.connections.len());
     for (k, v) in &fam {
         println!("  caster trunk/{k:<14} {:>8.1} msg/s", rate(*v));
     }
@@ -353,5 +412,16 @@ fn bus_load_of_a_running_fader() {
     println!("  Ward-Beck deliveries     {:>8.1} lines/s ({:.1} local, acked)", rate(lines), rate(local));
     println!("  …/line  per line (0.5.0) {:>8.1} msg/s   batched (0.6.0) {:>8.1} msg/s", rate(lines), rate(line_batches));
     println!("  …/ack   per line (0.5.0) {:>8.1} msg/s   batched (0.6.0) {:>8.1} msg/s", rate(local), rate(ack_batches));
+    println!("  line per protocol (0.7.0) {:>7.1} msg/s   ack per protocol (0.7.0) {:>7.1} msg/s   ({n_protocols} protocols)", rate(line_proto), rate(ack_proto));
+    println!("  sim state per frame (0.6.0) {:>5.1} msg/s   per protocol (0.7.0) {:>7.1} msg/s", rate(state_frame), rate(state_proto));
+    for (k, v) in &lifetimes {
+        println!("    {k:<34} {:>8.1} /s", rate(*v));
+    }
+    let mut by: Vec<(&String, &u64)> = fields.iter().collect();
+    by.sort_by(|a, b| b.1.cmp(a.1));
+    println!("  changed documents, by field that moved (a document can count under several):");
+    for (k, v) in by.into_iter().take(20) {
+        println!("    {k:<34} {:>8.1} /s", rate(*v));
+    }
     let _ = std::fs::remove_dir_all(root);
 }
