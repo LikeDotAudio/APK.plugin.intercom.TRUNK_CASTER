@@ -24,3 +24,10 @@ libc = "0.2"
 [[bin]]
 name = "apk-trunk_caster"
 path = "src/bin/apk-trunk_caster.rs"
+
+# The old `trunk-caster simulate`: a headless multi-day replay into day files
+# (src/simulate.rs). A binary because a year is minutes of CPU on a scratch
+# copy, not a request the live caster answers.
+[[bin]]
+name = "apk-trunk_caster-simulate"
+path = "src/bin/apk-trunk_caster-simulate.rs"

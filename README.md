@@ -13,7 +13,7 @@ once as its MQTT twin.
 | | |
 |---|---|
 | **Recipe** | `Docker/docker-compose.yml` — no Dockerfile: it runs a binary from the shared plugin image built by `PODS/POD.THICK/DISCOVERY.Engine/Docker/Dockerfile`, extending `plugin-host` in `DISCOVERY.Engine/Docker/plugin-base.yml` |
-| **Source** | `SRC/` — crate `apkaudio-trunk_caster`, a member of the `DISCOVERY.Engine/SRC` workspace (as `members/PLUGIN.TRUNK_CASTER`); bin `apk-trunk_caster` (`main!(token = "trunk_caster", run = [run_trunk_caster_agent], panels = [trunk_caster])`). The caster's logic is the Trunk-Caster runtime's, ported from `PODS/POD.THICK/INTERCOM.Caster/SRC/RUST-RUNTIME` (kept there as the reference) |
+| **Source** | `SRC/` — crate `apkaudio-trunk_caster`, a member of the `DISCOVERY.Engine/SRC` workspace (as `members/PLUGIN.TRUNK_CASTER`); bin `apk-trunk_caster` (`main!(token = "trunk_caster", run = [run_trunk_caster_agent], panels = [trunk_caster])`). The caster's logic is the Trunk-Caster runtime's, ported from the imported `INTERCOM.Caster/SRC/RUST-RUNTIME` (retired there, ROAD-3453). A second bin, `apk-trunk_caster-simulate`, is the old `trunk-caster simulate`: a headless multi-day replay into day files |
 | **Container** | `Plugin-TRUNK_CASTER`, command `apk-trunk_caster`; state on the named volume `apk-audio-trunk-state` at `/var/lib/apkaudio/trunk` |
 | **Profile** | `intercom` (`raise = compose`) |
 | **Network** | host — the Ward-Beck port `0.0.0.0:7879` (`wb_bind`, `wb_port`) |
@@ -33,6 +33,8 @@ Every topic is under `APK.audio/System/Protocols/`. Payload shapes are in `contr
 | `trunk/Connection/{id}` | yes | one call: who, from/to frame and port, `direct` or `via`, its hops, its lease and park state |
 | `trunk/Crosspoint/{frame}` | yes | the frame's closed crosspoints (`U<nn>`/`C<n>`), whole, with `seq` and `at` |
 | `trunk/Booking/{id}`, `trunk/Site/{slug}`, `trunk/Relay/{matrix}/{port}` | yes | bookings, the sites of `TRUNK-GLOBAL/sites.json`, relay bindings |
+| `trunk/View/{Status,Report,Regions,PhoneBook,Bandwidth,Captures,Presets,Productions,Globe}` | yes, sent only on change every `views_ms` (5 s) | the old runtime's GET-only views (`src/views.rs`): status, the run report (`{"markdown"}`), every site's local time and load, the phone book, voice bandwidth, the capture list, the fader's event presets, each production's counters, the trunk trend history. Shapes in `contracts/TRUNK.md` (Views) |
+| `trunk/View/Taps/{frame}`, `trunk/View/Capture/{id}` | yes, as above | one frame's tap strip (the gain on each closed crosspoint); one capture analysed (summary and hour / half-hour / quarter-hour buckets, no samples) |
 | `trunk/Event/{Crosspoint,Gpio,Label,Gain,Relay}` | no | what happened, once, in sequence order. Nothing old is sent at boot |
 | `trunk/outgoing/command` → `trunk/incoming/result` | no | the 21 verbs that replaced the old runtime's POST routes. A retained command is ignored |
 | `trunk_sim/{protocol}/Frame/{frame}/line` | no | the MQTT twin of each Ward-Beck line, caster → sim |
@@ -41,7 +43,34 @@ Every topic is under `APK.audio/System/Protocols/`. Payload shapes are in `contr
 | `trunk_caster/incoming/state`, `detail`, `api`, `selftest*` | runner's | `listening`; `detail` gives protocols → frames, trunks, connections, crosspoints, remote frames, Ward-Beck, MQTT twin, clock |
 
 A thing that leaves is erased with a zero-length retained payload. On each pass (`publish_ms`,
-1 s) a document is compared with what was last sent, and only changes go out.
+1 s) a document is compared with what was last sent, and only changes go out: a check-in or a tick
+that changes nothing publishes nothing. With the fader paused the caster publishes **nothing**
+between passes (measured 2026-10-31: 0 caster messages in 10 s; the ~31/s on the bus then are the
+simulators' panel leaves, restated so their panels do not expire).
+
+**The readback.** A retained document lives on the broker, not in the caster: if another client
+clears one (`mosquitto_pub -r -n`, a fixture cleanup), the caster would go on believing it had said
+it. So it subscribes to its own retained families (`Device/Frame/+`, `Trunk/+`, `Connection/+`,
+`Crosspoint/+`, `Booking/+`, `Site/+`, `Relay/+/+`, `View/#`); when one of them is emptied while the
+caster still holds the document, the next pass says it again. Its own erasures arrive too and find
+nothing held. A new broker session (ConnAck) resends everything.
+
+### The views
+
+`trunk::view_topic` / `view_item_topic` (contracts 0.5.0) build them, and `contracts/TRUNK.md`
+gives every shape. Each is retained, sent only when it changed (every `views_ms`), and a keyed one
+(a frame's tap strip, a capture) is erased when its key goes.
+
+## A replay, headless
+
+`apk-trunk_caster-simulate` runs the caster flat out for days of simulated time on a scratch copy
+of its folders and writes one file per day of status + globe frames, for a replay to play back.
+It touches nothing on the bus; a verb would hold the live caster for minutes.
+
+```sh
+apk-trunk_caster-simulate --days 7 --every 1800 --out /tmp/replay
+# --root DIR (default: the state volume, else the baked seed) --first-day N --tick-ms MS --fader FILE
+```
 
 ## The simulation is off by default
 
@@ -63,7 +92,7 @@ The fader is the operator's file on the volume, so a volume made by an older ima
 
 ```sh
 cd PODS/POD.THICK/DISCOVERY.Engine/SRC
-cargo test -p apkaudio-trunk_caster          # 50: routing, crosspoints, trends, labels, voice, commands, publisher, WB loopback
+cargo test -p apkaudio-trunk_caster          # 55: routing, crosspoints, trends, labels, voice, commands, publisher, readback, views, simulate, WB loopback
 cargo clippy -p apkaudio-trunk_caster --no-deps --all-targets -- -D warnings
 mosquitto_pub -t APK.audio/System/Protocols/trunk/outgoing/command \
   -m '{"id":"1","verb":"connect","args":{"who":"Me","from":"auckland-02","to":"san-francisco-02"}}'

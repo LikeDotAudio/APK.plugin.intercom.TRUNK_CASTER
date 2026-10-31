@@ -156,3 +156,74 @@ fn a_frame_checks_in_over_the_ward_beck_port() {
     assert!(got.contains(",CLOSE,"), "no CLOSE line came down the port: {got:?}");
     let _ = std::fs::remove_dir_all(root);
 }
+
+#[test]
+fn the_views_are_retained_documents_sent_only_on_change() {
+    let (mut rt, root) = runtime("views");
+    let mut views = crate::views::ViewPublisher::default();
+    let first = views.pass(&rt);
+    let topics: Vec<&str> = first.iter().map(|(t, _, _)| t.as_str()).collect();
+    for name in ["Status", "Report", "Regions", "PhoneBook", "Bandwidth", "Captures", "Presets", "Productions", "Globe"] {
+        let want = format!("APK.audio/System/Protocols/trunk/View/{name}");
+        assert!(topics.contains(&want.as_str()), "{want} missing from {topics:?}");
+    }
+    assert!(topics.iter().any(|t| t.starts_with("APK.audio/System/Protocols/trunk/View/Taps/")), "no tap strip");
+    assert!(first.iter().all(|(_, _, retained)| *retained));
+    let report: Value = serde_json::from_slice(&first.iter().find(|(t, _, _)| t.ends_with("/View/Report")).unwrap().1).unwrap();
+    assert!(report["markdown"].as_str().unwrap().starts_with('#'));
+    // Nothing moved: nothing goes out.
+    assert!(views.pass(&rt).is_empty(), "an unchanged view went out again");
+    // A connection moves the tap strips of the frames it crosses, and the status.
+    let frames: Vec<String> = rt.state.frames.iter().map(|f| f.id.clone()).collect();
+    let r = command(&mut rt, serde_json::json!({"id": "v1", "verb": "connect", "args": {"who": "Sam", "from": frames[0], "to": frames[1]}}));
+    assert_eq!(r["status"], "done", "{r}");
+    let moved: Vec<String> = views.pass(&rt).into_iter().map(|(t, _, _)| t).collect();
+    assert!(moved.iter().any(|t| t.ends_with("/View/Status")), "{moved:?}");
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn simulate_writes_a_replayable_day() {
+    let (rt, root) = runtime("simulate");
+    let out = root.join("replay-out");
+    let o = crate::simulate::SimOpts { days: 1, first_day: 0, every: 7200.0, tick_ms: 20_000, out: out.clone(), fader: None };
+    crate::simulate::run(&rt.layout, rt.state.shape, "test".into(), "HQ".into(), &o).unwrap();
+    let index: Value = serde_json::from_str(&std::fs::read_to_string(out.join("index.json")).unwrap()).unwrap();
+    assert_eq!(index["days"], 1);
+    let day: Vec<Value> = serde_json::from_str(&std::fs::read_to_string(out.join("day-000.json")).unwrap()).unwrap();
+    assert!(!day.is_empty());
+    assert!(day[0]["s"].is_object() && day[0]["g"]["trunkList"].is_array(), "{}", day[0]);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn a_site_erased_by_another_client_is_said_again_and_nothing_else_moves() {
+    let (rt, root) = runtime("readback");
+    let mut p = Publisher::default();
+    let first = p.pass(&rt);
+    let sites: Vec<&String> = first.iter().map(|(t, _, _)| t).filter(|t| t.contains("/trunk/Site/")).collect();
+    assert_eq!(sites.len(), rt.sites.sites.len(), "every site is a retained document");
+    assert!(p.pass(&rt).iter().all(|(t, _, _)| !t.contains("/Site/")), "an unchanged site went out again");
+    // Somebody clears one on the broker; the readback tells the publisher.
+    let lost = sites[0].clone();
+    assert!(p.forget(&lost));
+    let again = p.pass(&rt);
+    let resent: Vec<&String> = again.iter().map(|(t, _, _)| t).filter(|t| t.contains("/Site/")).collect();
+    assert_eq!(resent, vec![&lost], "only the erased site is said again");
+    // Its own erasures are not "lost": nothing is held for them.
+    assert!(!p.forget("APK.audio/System/Protocols/trunk/Site/nowhere"));
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn a_retained_document_the_caster_does_not_hold_is_stale() {
+    let (rt, root) = runtime("stale");
+    let docs = Publisher::documents(&rt);
+    let views = crate::views::documents(&rt);
+    let held = docs.keys().next().unwrap().clone();
+    let view = views.keys().next().unwrap().clone();
+    let old = "APK.audio/System/Protocols/trunk/Connection/c-from-an-earlier-run".to_string();
+    let stale = crate::bus::stale_topics(&[held, view, old.clone(), old.clone()], &docs, &views);
+    assert_eq!(stale, vec![old], "only the document nobody holds is erased, once");
+    let _ = std::fs::remove_dir_all(root);
+}

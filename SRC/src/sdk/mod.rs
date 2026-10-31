@@ -3,7 +3,7 @@
 //! The Trunk-Caster SDK's model, ported in (ROAD-3440).
 //!
 //! `types`, `labels`, `sites`, `voice`, `wardbeck` and `folders` are the
-//! Trunk-Caster SDK's own files (`INTERCOM.Caster/SRC/TRUNK-CASTER-SDK/src`):
+//! Trunk-Caster SDK's own files (imported as `INTERCOM.Caster/SRC/TRUNK-CASTER-SDK/src`; the crate retired there, ROAD-3453):
 //! the caster's state is still these structs, persisted as before. What
 //! crosses the bus is the APK contract, `apkaudio_contracts::trunk`, whose
 //! documents carry these structs' field names (contracts/TRUNK.md).

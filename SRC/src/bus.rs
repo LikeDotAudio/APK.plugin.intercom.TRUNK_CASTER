@@ -42,6 +42,13 @@ fn doc<T: serde::Serialize>(t: &T) -> Option<String> {
 }
 
 impl Publisher {
+    /// Somebody else erased `topic` on the broker while this caster still
+    /// holds the document: forget having sent it, so the next pass says it
+    /// again. True when the caster did hold it.
+    pub fn forget(&mut self, topic: &str) -> bool {
+        self.retained.remove(topic).is_some()
+    }
+
     /// Every retained document the runtime implies now, keyed by topic.
     pub fn documents(rt: &Runtime) -> BTreeMap<String, String> {
         let mut out = BTreeMap::new();
@@ -154,6 +161,16 @@ impl Publisher {
     }
 }
 
+/// The replayed retained topics this caster does not hold: left by an earlier
+/// run (or anyone else), so they are erased. A topic it holds is kept even if
+/// its body differs — the next pass sends what changed.
+pub fn stale_topics(heard: &[String], docs: &BTreeMap<String, String>, views: &BTreeMap<String, String>) -> Vec<String> {
+    let mut out: Vec<String> = heard.iter().filter(|t| !docs.contains_key(*t) && !views.contains_key(*t)).cloned().collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
 /// The caster's own panel: one device, `trunk_caster/Device/Caster/<site>/<field>`.
 pub fn panel_leaves(rt: &Runtime, site: &str) -> Vec<Publication> {
     let key = trunk::slugify(site);
@@ -249,14 +266,34 @@ pub fn run(s: &Settings, mqtt_host: &str, mqtt_port: u16) {
     let (command_topic, _) = trunk::command_topic();
     let (result_topic, _) = trunk::result_topic();
     let resend = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    // THE READBACK (ROAD-3453). A retained document lives on the broker, not
+    // here: another client clearing it (`-r -n`, a fixture cleanup) leaves the
+    // caster believing it was said. The caster listens to its own retained
+    // families and, when one of them is emptied while it still holds the
+    // document, says it again on the next pass. Its own erasures arrive too,
+    // and find nothing held.
+    let erased: Arc<Mutex<Vec<String>>> = Arc::default();
+    // And the other way round: at subscribe the broker replays every retained
+    // document in those families. One this caster does not hold was left by an
+    // earlier run (or by anyone): it is stale, and the caster erases it — the
+    // publisher only ever erases what it sent itself.
+    let replayed: Arc<Mutex<Vec<String>>> = Arc::default();
+    let readback: Vec<String> = ["Device/Frame/+", "Trunk/+", "Connection/+", "Crosspoint/+", "Booking/+", "Site/+", "Relay/+/+", "View/#"]
+        .iter()
+        .map(|f| format!("{}{f}", trunk::caster_wildcard().trim_end_matches('#')))
+        .collect();
     {
-        let (client, rt, resend) = (client.clone(), rt.clone(), resend.clone());
+        let (client, rt, resend, erased, replayed) = (client.clone(), rt.clone(), resend.clone(), erased.clone(), replayed.clone());
         let command_topic = command_topic.clone();
+        let readback = readback.clone();
         std::thread::spawn(move || {
             for event in connection.iter() {
                 match event {
                     Ok(rumqttc::Event::Incoming(rumqttc::Packet::ConnAck(_))) => {
                         let _ = client.try_subscribe(command_topic.clone(), QoS::AtLeastOnce);
+                        for f in &readback {
+                            let _ = client.try_subscribe(f.clone(), QoS::AtMostOnce);
+                        }
                         // A new session: say every retained document again.
                         resend.store(true, std::sync::atomic::Ordering::Relaxed);
                     }
@@ -271,6 +308,12 @@ pub fn run(s: &Settings, mqtt_host: &str, mqtt_port: u16) {
                         };
                         let _ = client.try_publish(result_topic.clone(), QoS::AtLeastOnce, false, answer.into_bytes());
                     }
+                    Ok(rumqttc::Event::Incoming(rumqttc::Packet::Publish(p))) if p.payload.is_empty() => {
+                        erased.lock().unwrap_or_else(|e| e.into_inner()).push(p.topic.clone());
+                    }
+                    Ok(rumqttc::Event::Incoming(rumqttc::Packet::Publish(p))) if p.retain => {
+                        replayed.lock().unwrap_or_else(|e| e.into_inner()).push(p.topic.clone());
+                    }
                     Ok(_) => {}
                     Err(_) => std::thread::sleep(Duration::from_secs(2)),
                 }
@@ -279,7 +322,9 @@ pub fn run(s: &Settings, mqtt_host: &str, mqtt_port: u16) {
     }
 
     let mut publisher = Publisher::default();
+    let mut views = crate::views::ViewPublisher::default();
     let (mut last, mut last_publish, mut last_restate) = (Instant::now(), Instant::now() - s.publish, Instant::now() - s.restate);
+    let mut last_views = Instant::now() - s.views;
     loop {
         let now = Instant::now();
         let dt = now.duration_since(last).as_secs_f64();
@@ -297,6 +342,30 @@ pub fn run(s: &Settings, mqtt_host: &str, mqtt_port: u16) {
         }
         if resend.swap(false, std::sync::atomic::Ordering::Relaxed) {
             publisher.retained.clear();
+            views.clear();
+        }
+        let gone: Vec<String> = std::mem::take(&mut *erased.lock().unwrap_or_else(|e| e.into_inner()));
+        let mut restored = 0usize;
+        for t in &gone {
+            if publisher.forget(t) || views.forget(t) {
+                restored += 1;
+            }
+        }
+        if restored > 0 {
+            eprintln!("♻️  [TRUNK_CASTER] {restored} retained document(s) were erased by another client; saying them again");
+        }
+        let heard: Vec<String> = std::mem::take(&mut *replayed.lock().unwrap_or_else(|e| e.into_inner()));
+        if !heard.is_empty() {
+            let stale = {
+                let g = rt.lock().unwrap_or_else(|e| e.into_inner());
+                stale_topics(&heard, &Publisher::documents(&g), &crate::views::documents(&g))
+            };
+            for t in &stale {
+                let _ = client.try_publish(t.clone(), QoS::AtLeastOnce, true, Vec::new());
+            }
+            if !stale.is_empty() {
+                eprintln!("🧹 [TRUNK_CASTER] {} retained document(s) on the broker are not this caster's state; erased", stale.len());
+            }
         }
         if last_publish.elapsed() >= s.publish {
             last_publish = Instant::now();
@@ -306,6 +375,16 @@ pub fn run(s: &Settings, mqtt_host: &str, mqtt_port: u16) {
             };
             for (t, body, retain) in out {
                 let _ = client.try_publish(t, if retain { QoS::AtLeastOnce } else { QoS::AtMostOnce }, retain, body);
+            }
+        }
+        if last_views.elapsed() >= s.views {
+            last_views = Instant::now();
+            let out = {
+                let g = rt.lock().unwrap_or_else(|e| e.into_inner());
+                views.pass(&g)
+            };
+            for (t, body, retain) in out {
+                let _ = client.try_publish(t, QoS::AtLeastOnce, retain, body);
             }
         }
         if last_restate.elapsed() >= s.restate {

@@ -3,16 +3,21 @@
 //! apkaudio-trunk_caster — Trunk-Caster's caster, on the APK plugin SDK (ROAD-3440).
 //!
 //! WHAT CAME ACROSS. The caster's logic is the Trunk-Caster runtime's own
-//! (`INTERCOM.Caster/SRC/RUST-RUNTIME`, kept there as the reference):
-//! `runtime`, `routing`, `crosspoints`, `wb`, `voices`, `discover`, `protocol`,
-//! `frame`, `bookings`, `relay`, `trends`, `recorder`, `report`, `users`,
-//! `analyzer`, `snmp`, `util`, and the SDK's model under `sdk/`. Its state is
-//! still the TRUNK-* folders, now on the state volume.
+//! (imported as `INTERCOM.Caster/SRC/RUST-RUNTIME`, retired there by ROAD-3453
+//! once everything had come across — INTERCOM.Caster's ARCHITECTURE page says
+//! where each module went): `runtime`, `routing`, `crosspoints`, `wb`,
+//! `voices`, `discover`, `protocol`, `frame`, `bookings`, `relay`, `trends`,
+//! `recorder`, `report`, `simulate`, `users`, `analyzer`, `snmp`, `util`, and
+//! the SDK's model under `sdk/`. Its state is still the TRUNK-* folders, now
+//! on the state volume.
 //!
 //! WHAT WAS REPLACED. Its HTTP server, WebSocket, server-rendered pages and
 //! file-drop interface are gone; `bus.rs` puts the same state on the bus as
 //! the `trunk` contract's retained documents and events, and `command.rs`
-//! answers the 21 verbs that were its POST routes. Its own MQTT client is
+//! answers the 21 verbs that were its POST routes; `views.rs` publishes what
+//! its GET-only routes served (status, report, regions, phone book, bandwidth,
+//! captures, presets, productions, trend history, tap strips) as retained
+//! `trunk/View/…` documents, and `simulate` is its own binary. Its own MQTT client is
 //! `sdk/mqtt.rs` on rumqttc and the APK broker. The protocol table is data
 //! (`data/protocols.json`), and the manuals and starting configuration are
 //! baked from `data/seed/` (`seed.rs`) and laid onto the volume at boot.
@@ -30,6 +35,9 @@ pub mod seed;
 pub mod self_test;
 
 mod analyzer;
+pub mod report;
+pub mod simulate;
+pub mod views;
 mod bookings;
 mod crosspoints;
 mod discover;
@@ -62,6 +70,8 @@ pub struct Settings {
     pub mqtt_twin: bool,
     pub voices: bool,
     pub publish: Duration,
+    /// Between passes over the read-only views (`trunk/View/…`, views.rs).
+    pub views: Duration,
     pub restate: Duration,
 }
 
@@ -100,7 +110,7 @@ impl Settings {
         };
         let known = [
             "state_dir", "site", "frames_per_protocol", "user_ports", "casters", "channels", "tick_ms", "wb_bind", "wb_port",
-            "mqtt_twin", "voices", "publish_ms", "restate_s",
+            "mqtt_twin", "voices", "publish_ms", "views_ms", "restate_s",
         ];
         if let Some(k) = kv.keys().find(|k| !known.contains(&k.as_str()) && !RUNNER_KEYS.contains(&k.as_str())) {
             return Err(format!("config.ini declares {k}, which nothing reads"));
@@ -116,9 +126,10 @@ impl Settings {
         }
         let tick_ms = num("tick_ms")?;
         let publish_ms = num("publish_ms")?;
+        let views_ms = num("views_ms")?;
         let restate_s = num("restate_s")?;
-        if tick_ms < 20 || publish_ms < 100 || restate_s == 0 {
-            return Err("tick_ms ≥ 20, publish_ms ≥ 100 and restate_s ≥ 1, or the agent spins".into());
+        if tick_ms < 20 || publish_ms < 100 || views_ms < 1000 || restate_s == 0 {
+            return Err("tick_ms ≥ 20, publish_ms ≥ 100, views_ms ≥ 1000 and restate_s ≥ 1, or the agent spins".into());
         }
         let wb_port = match get("wb_port")?.as_str() {
             "" => None,
@@ -138,6 +149,7 @@ impl Settings {
             mqtt_twin: flag("mqtt_twin")?,
             voices: flag("voices")?,
             publish: Duration::from_millis(publish_ms),
+            views: Duration::from_millis(views_ms),
             restate: Duration::from_secs(restate_s),
         })
     }

@@ -4,9 +4,10 @@
 //! check-ins so a 24-hour collection reads at a glance, offline.
 
 use crate::util;
-use std::path::PathBuf;
+use std::fs;
+use std::path::{Path, PathBuf};
 use crate::sdk::folders::Layout;
-use crate::sdk::{Bucket, Capture, CaptureBuckets, Fader, RunSummary, Sample, WIRE_VERSION};
+use crate::sdk::{Bucket, Capture, CaptureBuckets, Fader, RunSummary, Sample, SimRun, WIRE_VERSION};
 
 const MAX_CAPTURE_SAMPLES: usize = 40_000; // 24 h at a sample every 2 s
 
@@ -127,6 +128,60 @@ pub fn buckets(s: &[Sample]) -> CaptureBuckets {
 
 pub fn path_for(layout: &Layout, id: &str) -> PathBuf {
     layout.captures_dir().join(format!("{}.json", id.replace(['/', '\\'], "_")))
+}
+
+/// Captures on disk, newest first, without their samples.
+pub fn list(layout: &Layout) -> Vec<Capture> {
+    let mut v: Vec<Capture> = match fs::read_dir(layout.captures_dir()) {
+        Ok(rd) => rd
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|x| x == "json"))
+            .filter_map(|p| util::read_json::<Capture>(&p).ok())
+            .map(|mut c| {
+                c.samples.clear();
+                c
+            })
+            .collect(),
+        Err(_) => Vec::new(),
+    };
+    v.sort_by(|a, b| b.started_at.cmp(&a.started_at));
+    v
+}
+
+/// A capture or a recorded run, by id, with samples, as a Capture so the
+/// analyzer treats them alike.
+pub fn load(layout: &Layout, id: &str) -> Option<Capture> {
+    let p = path_for(layout, id);
+    if p.is_file() {
+        return util::read_json::<Capture>(&p).ok().map(|mut c| {
+            if c.buckets.hour.is_empty() {
+                c.buckets = buckets(&c.samples);
+            }
+            if c.summary.samples == 0 {
+                c.summary = summarize(&c.samples);
+            }
+            c
+        });
+    }
+    let rp: &Path = &layout.runs_dir().join(format!("{}.json", id.replace(['/', '\\'], "_")));
+    let run: SimRun = util::read_json(rp).ok()?;
+    Some(Capture {
+        wire_version: WIRE_VERSION,
+        id: run.id.clone(),
+        note: format!("run ({})", run.reason),
+        started_at: run.started_at.clone(),
+        started_sim: run.started_sim,
+        started_clock: run.samples.first().map(|s| { let t = s.time_of_day as u64; format!("{:02}:{:02}", t / 3600, (t % 3600) / 60) }).unwrap_or_default(),
+        ended_at: run.ended_at.clone(),
+        ended_sim: run.ended_sim,
+        fader: run.fader.clone(),
+        frames: run.frames,
+        sites: run.sites,
+        summary: summarize(&run.samples),
+        buckets: buckets(&run.samples),
+        samples: run.samples,
+    })
 }
 
 #[cfg(test)]
