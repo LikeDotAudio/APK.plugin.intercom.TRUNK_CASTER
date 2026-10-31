@@ -104,20 +104,47 @@ fn the_publisher_sends_changes_only_and_erases_what_left() {
     let (mut rt, root) = runtime("publish");
     let mut p = Publisher::default();
     let first = p.pass(&rt);
-    let frame_topic = trunk::frame_topic(&rt.state.frames[0].id).unwrap().0;
+    let frame_topic = trunk::frame_doc_topic(&rt.state.frames[0].id).unwrap().0;
     assert!(first.iter().any(|(t, b, r)| *t == frame_topic && *r && !b.is_empty()));
-    let doc: Value = serde_json::from_slice(&first.iter().find(|(t, _, _)| *t == frame_topic).unwrap().1).unwrap();
-    assert!(doc.get("endpoint").is_none() && doc.get("seconds_since_last_connection").is_none());
+    let doc = trunk::parse_frame_doc(std::str::from_utf8(&first.iter().find(|(t, _, _)| *t == frame_topic).unwrap().1).unwrap()).unwrap();
+    let device = doc.device.expect("the frame's own advertisement is folded in");
+    assert!(device.get("endpoint").is_none() && device.get("seconds_since_last_connection").is_none());
+    assert!(device["advertised_at"].as_str().is_some_and(|a| !a.is_empty()), "stamped when sent");
     assert!(p.pass(&rt).is_empty(), "a second pass with nothing changed sends nothing");
+    // 0.8.0: none of the 0.7.0 per-thing families is written any more.
+    for old in ["/trunk/Device/Frame/", "/trunk/Trunk/", "/trunk/Connection/", "/trunk/Crosspoint/"] {
+        assert!(first.iter().all(|(t, _, _)| !t.contains(old)), "{old} is folded into trunk/Frame/{{frame}}");
+    }
 
     let (a, b) = (rt.state.frames[0].id.clone(), rt.state.frames[1].id.clone());
     command(&mut rt, serde_json::json!({"id": "c-1", "verb": "connect", "args": {"who": "X", "from": a, "to": b}}));
-    let conn_topic = trunk::connection_topic("c-1").unwrap().0;
+    let a_topic = trunk::frame_doc_topic(&a).unwrap().0;
     let after = p.pass(&rt);
-    assert!(after.iter().any(|(t, b, r)| *t == conn_topic && *r && !b.is_empty()));
+    assert_eq!(after.iter().filter(|(t, _, _)| *t == a_topic).count(), 1, "a frame goes out once per pass, however much of it moved");
+    let held = trunk::parse_frame_doc(std::str::from_utf8(&after.iter().find(|(t, _, _)| *t == a_topic).unwrap().1).unwrap()).unwrap();
+    assert!(held.connections.contains_key("c-1"), "the connection sits in its from_frame's document");
+    assert!(held.crosspoints.as_ref().is_some_and(|x| x["seq"].as_u64().is_some() && x["closed"].as_array().is_some_and(|c| !c.is_empty())));
+    // Every trunk and every connection is in exactly one document.
+    let all: Vec<trunk::FrameDoc> = Publisher::frame_docs(&rt).into_values().collect();
+    assert_eq!(all.iter().map(|d| d.connections.len()).sum::<usize>(), rt.state.connections.len());
+    assert_eq!(all.iter().map(|d| d.trunks.len()).sum::<usize>(), rt.state.trunks.len());
     command(&mut rt, serde_json::json!({"id": "c-2", "verb": "release", "args": {"connection": "c-1"}}));
     let gone = p.pass(&rt);
-    assert!(gone.iter().any(|(t, b, r)| *t == conn_topic && *r && b.is_empty()), "the released connection is erased");
+    let later = gone.iter().find(|(t, _, _)| *t == a_topic).map(|(_, b, _)| trunk::parse_frame_doc(std::str::from_utf8(b).unwrap()).unwrap());
+    let later = later.expect("the frame moved: its connection left");
+    assert!(!later.connections.contains_key("c-1"), "the released connection leaves its frame's document");
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn a_frame_with_nothing_left_is_erased() {
+    let (rt, root) = runtime("erase");
+    let mut p = Publisher::default();
+    p.pass(&rt);
+    let ghost = trunk::frame_doc_topic("gone-01").unwrap().0;
+    p.retained.insert(ghost.clone(), "{}".into());
+    let out = p.pass(&rt);
+    assert!(out.iter().any(|(t, b, r)| *t == ghost && *r && b.is_empty()), "a frame the runtime no longer has is erased");
     let _ = std::fs::remove_dir_all(root);
 }
 
@@ -225,6 +252,17 @@ fn a_retained_document_the_caster_does_not_hold_is_stale() {
     let old = "APK.audio/System/Protocols/trunk/Connection/c-from-an-earlier-run".to_string();
     let stale = crate::bus::stale_topics(&[held, view, old.clone(), old.clone()], &docs, &views);
     assert_eq!(stale, vec![old], "only the document nobody holds is erased, once");
+    // 0.8.0: what a 0.7.0 caster retained per device frame, trunk, connection
+    // and crosspoint frame is nobody's now — the readback erases it.
+    let f = rt.state.frames[0].id.clone();
+    let legacy: Vec<String> = [trunk::frame_topic(&f), trunk::crosspoints_topic(&f), trunk::trunk_topic("trunk-00001"), trunk::connection_topic("c-1")]
+        .into_iter()
+        .map(|t| t.unwrap().0)
+        .collect();
+    let mut want = legacy.clone();
+    want.sort();
+    assert_eq!(crate::bus::stale_topics(&legacy, &docs, &views), want);
+    assert!(docs.contains_key(&trunk::frame_doc_topic(&f).unwrap().0), "the folded document is held");
     let _ = std::fs::remove_dir_all(root);
 }
 
@@ -281,6 +319,8 @@ fn bus_load_of_a_running_fader() {
     let mut publisher = Publisher::default();
     let mut views = crate::views::ViewPublisher::default();
     let mut fam: BTreeMap<String, u64> = BTreeMap::new();
+    // Payload bytes per family: folding trades messages for bigger documents (0.8.0).
+    let mut fam_bytes: BTreeMap<String, u64> = BTreeMap::new();
     let mut moved: BTreeMap<String, u64> = BTreeMap::new();
     let mut said: BTreeSet<String> = BTreeSet::new();
     let (mut lines, mut line_batches, mut ack_batches, mut local) = (0u64, 0u64, 0u64, 0u64);
@@ -319,6 +359,7 @@ fn bus_load_of_a_running_fader() {
         if warm && start.elapsed() >= Duration::from_secs(warm_s) {
             warm = false;
             fam.clear();
+            fam_bytes.clear();
             moved.clear();
             (lines, line_batches, ack_batches, local) = (0, 0, 0, 0);
             (line_proto, ack_proto, state_frame, state_proto) = (0, 0, 0, 0);
@@ -360,6 +401,7 @@ fn bus_load_of_a_running_fader() {
                 let rest = t.trim_start_matches("APK.audio/System/Protocols/trunk/");
                 let key = if rest.starts_with("Event/") { rest.to_string() } else { rest.split('/').next().unwrap_or("").to_string() };
                 *fam.entry(key.clone()).or_default() += 1;
+                *fam_bytes.entry(key.clone()).or_default() += (t.len() + body.len()) as u64;
                 // How a document moved: first said, changed, or erased.
                 let how = if body.is_empty() { "erased" } else if said.insert(t.clone()) { "new" } else { "changed" };
                 if how == "new" {
@@ -390,7 +432,10 @@ fn bus_load_of_a_running_fader() {
             }
         }
         if n.is_multiple_of(s.views.as_millis() as u64 / s.tick.as_millis() as u64) {
-            *fam.entry("View/*".into()).or_default() += views.pass(&rt).len() as u64;
+            for (t, body, _) in views.pass(&rt) {
+                *fam.entry("View/*".into()).or_default() += 1;
+                *fam_bytes.entry("View/*".into()).or_default() += (t.len() + body.len()) as u64;
+            }
         }
         n += 1;
         let spent = now.elapsed();
@@ -403,9 +448,9 @@ fn bus_load_of_a_running_fader() {
     let own: u64 = fam.values().sum();
     println!("bus load over {wall:.0} s wall at {}× ({} frames, clock {} at the end, {} connections live):", rt.fader.speed, rt.state.frames.len(), rt.clock(), rt.state.connections.len());
     for (k, v) in &fam {
-        println!("  caster trunk/{k:<14} {:>8.1} msg/s", rate(*v));
+        println!("  caster trunk/{k:<14} {:>8.1} msg/s {:>9.1} kB/s", rate(*v), rate(fam_bytes.get(k).copied().unwrap_or(0)) / 1000.0);
     }
-    println!("  caster own total         {:>8.1} msg/s", rate(own));
+    println!("  caster own total         {:>8.1} msg/s {:>9.1} kB/s", rate(own), rate(fam_bytes.values().sum()) / 1000.0);
     for (k, v) in &moved {
         println!("    {k:<24} {:>8.1} msg/s", rate(*v));
     }

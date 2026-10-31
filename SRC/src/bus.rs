@@ -4,10 +4,12 @@
 //!
 //! WHAT REPLACED THE PAGES. The old runtime rendered its state as HTML and
 //! streamed it down a WebSocket. Here the same state is the `trunk`
-//! contract's RETAINED documents — one per frame, trunk, connection, frame's
-//! crosspoints, booking, site and relay binding — compared on every pass
-//! with what was last sent, so only a change goes out, and a thing that left
-//! is erased with a zero-length retained payload. What happened (crosspoint
+//! contract's RETAINED documents — one per frame (since contracts 0.8.0 the
+//! frame's device, the trunks it anchors, the connections it starts and its
+//! closed crosspoints folded into `trunk/Frame/{frame}`), booking, site and
+//! relay binding — compared on every pass with what was last sent, so only a
+//! change goes out (a frame at most once per pass), and a thing that left is
+//! erased with a zero-length retained payload. What happened (crosspoint
 //! deltas, GPIO, labels, gains, relay events) goes out once, unretained, as
 //! an event, in sequence order.
 //!
@@ -33,12 +35,29 @@ pub type Publication = (String, Vec<u8>, bool);
 /// What was last said, so a pass sends only what changed.
 #[derive(Default)]
 pub struct Publisher {
-    retained: HashMap<String, String>,
+    pub(crate) retained: HashMap<String, String>,
     seq: BTreeMap<&'static str, u64>,
+    /// Per frame: when its device and its crosspoints last changed, so a
+    /// frame document restated for a connection keeps the stamps of the
+    /// parts that did not move (a reader compares parts, not documents).
+    stamps: HashMap<String, Stamps>,
+}
+
+#[derive(Default)]
+struct Stamps {
+    device: String,
+    advertised_at: String,
+    closed: String,
+    xp_seq: u64,
+    xp_at: String,
 }
 
 fn doc<T: serde::Serialize>(t: &T) -> Option<String> {
     serde_json::to_string(t).ok()
+}
+
+fn value<T: serde::Serialize>(t: &T) -> Option<Value> {
+    serde_json::to_value(t).ok()
 }
 
 impl Publisher {
@@ -49,32 +68,39 @@ impl Publisher {
         self.retained.remove(topic).is_some()
     }
 
-    /// Every retained document the runtime implies now, keyed by topic.
-    pub fn documents(rt: &Runtime) -> BTreeMap<String, String> {
-        let mut out = BTreeMap::new();
-        let mut put = |topic: Result<(String, bool), apkaudio_contracts::topics::TopicError>, body: Option<String>| {
-            if let (Ok((t, _)), Some(b)) = (topic, body) {
-                out.insert(t, b);
-            }
-        };
+    /// Every frame's folded state (contracts 0.8.0, `trunk/Frame/{frame}`),
+    /// UNSTAMPED: the device without `advertised_at`, the crosspoints without
+    /// `seq` / `at`, so two passes compare equal when nothing moved. A trunk
+    /// sits in its `a_frame`'s document, a connection in its `from_frame`'s; a
+    /// frame with nothing (no device of its own, no trunk, connection or
+    /// closed crosspoint) has no document.
+    pub fn frame_docs(rt: &Runtime) -> BTreeMap<String, trunk::FrameDoc> {
+        let mut out: BTreeMap<String, trunk::FrameDoc> = BTreeMap::new();
+        fn at<'a>(out: &'a mut BTreeMap<String, trunk::FrameDoc>, frame: &str) -> &'a mut trunk::FrameDoc {
+            out.entry(frame.to_string()).or_insert_with(|| trunk::FrameDoc { frame: frame.to_string(), ..Default::default() })
+        }
         for mut f in rt.advertisements() {
             f.endpoint = None;
             f.seconds_since_last_connection = None;
-            f.advertised_at = String::new();
             let mut v = serde_json::to_value(&f).unwrap_or(Value::Null);
             if let Some(m) = v.as_object_mut() {
                 m.remove("endpoint");
                 m.remove("seconds_since_last_connection");
+                m.remove("advertised_at");
             }
-            put(trunk::frame_topic(&f.id), Some(v.to_string()));
+            at(&mut out, &f.id).device = Some(v);
         }
         for t in &rt.state.trunks {
-            put(trunk::trunk_topic(&t.id), doc(t));
+            if let Some(v) = value(t) {
+                at(&mut out, &t.a_frame).trunks.insert(t.id.clone(), v);
+            }
         }
         for c in &rt.state.connections {
-            put(trunk::connection_topic(&c.id), doc(c));
+            if let Some(v) = value(c) {
+                at(&mut out, &c.from_frame).connections.insert(c.id.clone(), v);
+            }
         }
-        // Crosspoints: each frame's closed set, whole.
+        // Crosspoints: each frame's closed set, whole, in (input, output) order.
         let mut by_frame: BTreeMap<&str, Vec<&crate::sdk::Crosspoint>> = BTreeMap::new();
         for x in &rt.crosspoints.current {
             by_frame.entry(x.frame.as_str()).or_default().push(x);
@@ -83,9 +109,21 @@ impl Publisher {
             xs.sort_by(|a, b| (&a.input, &a.output).cmp(&(&b.input, &b.output)));
             let closed: Vec<Value> =
                 xs.iter().map(|x| serde_json::json!({"input": x.input, "output": x.output, "connection": x.connection})).collect();
-            let body = serde_json::json!({"frame": frame, "closed": closed});
-            put(trunk::crosspoints_topic(frame), Some(body.to_string()));
+            at(&mut out, frame).crosspoints = Some(serde_json::json!({"frame": frame, "closed": closed}));
         }
+        // A frame id that is not one topic segment cannot be said (the contract refuses it).
+        out.retain(|f, _| apkaudio_contracts::topics::is_segment(f));
+        out
+    }
+
+    /// Every retained document but the frames', keyed by topic.
+    fn other_documents(rt: &Runtime) -> BTreeMap<String, String> {
+        let mut out = BTreeMap::new();
+        let mut put = |topic: Result<(String, bool), apkaudio_contracts::topics::TopicError>, body: Option<String>| {
+            if let (Ok((t, _)), Some(b)) = (topic, body) {
+                out.insert(t, b);
+            }
+        };
         for b in &rt.bookings.list {
             put(trunk::booking_topic(&b.id), doc(b));
         }
@@ -100,15 +138,66 @@ impl Publisher {
         out
     }
 
-    /// The changes since the last pass: new and changed documents (the
-    /// crosspoint document gains `seq` and `at` only when it changed), erased
+    /// Every retained document the runtime implies now, keyed by topic
+    /// (frame documents unstamped).
+    pub fn documents(rt: &Runtime) -> BTreeMap<String, String> {
+        let mut out = Self::other_documents(rt);
+        for (frame, d) in Self::frame_docs(rt) {
+            if let Ok((t, _)) = trunk::frame_doc_topic(&frame) {
+                out.insert(t, trunk::render_frame_doc(&d));
+            }
+        }
+        out
+    }
+
+    /// Stamp a frame document about to be sent: the device's `advertised_at`
+    /// and the crosspoints' `seq` / `at` move only when that part moved.
+    fn stamp(&mut self, mut d: trunk::FrameDoc, xp_seq: u64, now: &str) -> trunk::FrameDoc {
+        let st = self.stamps.entry(d.frame.clone()).or_default();
+        if let Some(Value::Object(m)) = d.device.as_mut() {
+            let key = Value::Object(m.clone()).to_string();
+            if st.device != key || st.advertised_at.is_empty() {
+                st.device = key;
+                st.advertised_at = now.to_string();
+            }
+            m.insert("advertised_at".into(), st.advertised_at.clone().into());
+        } else {
+            st.device.clear();
+        }
+        if let Some(Value::Object(m)) = d.crosspoints.as_mut() {
+            let key = m.get("closed").map(Value::to_string).unwrap_or_default();
+            if st.closed != key || st.xp_at.is_empty() {
+                st.closed = key;
+                st.xp_seq = xp_seq;
+                st.xp_at = now.to_string();
+            }
+            m.insert("seq".into(), st.xp_seq.into());
+            m.insert("at".into(), st.xp_at.clone().into());
+        } else {
+            st.closed.clear();
+        }
+        d
+    }
+
+    /// The changes since the last pass: new and changed documents (a frame
+    /// document at most once per pass, however much of it moved), erased
     /// ones, and every event newer than the last one sent.
     pub fn pass(&mut self, rt: &Runtime) -> Vec<Publication> {
         let mut out = Vec::new();
-        let now = Self::documents(rt);
+        let mut now = Self::other_documents(rt);
+        let mut frames: HashMap<String, trunk::FrameDoc> = HashMap::new();
+        for (frame, d) in Self::frame_docs(rt) {
+            if let Ok((t, _)) = trunk::frame_doc_topic(&frame) {
+                now.insert(t.clone(), trunk::render_frame_doc(&d));
+                frames.insert(t, d);
+            }
+        }
         let gone: Vec<String> = self.retained.keys().filter(|t| !now.contains_key(*t)).cloned().collect();
         for t in gone {
             self.retained.remove(&t);
+            if let Some(f) = trunk::parse_frame_doc_topic(&t) {
+                self.stamps.remove(&f);
+            }
             out.push((t, Vec::new(), true));
         }
         let xp_seq = rt.crosspoints.seq;
@@ -117,19 +206,10 @@ impl Publisher {
             if self.retained.get(&t) == Some(&body) {
                 continue;
             }
-            let mut sent = body.clone();
-            if t.contains("/Crosspoint/")
-                && let Ok(Value::Object(mut m)) = serde_json::from_str::<Value>(&body)
-            {
-                m.insert("seq".into(), xp_seq.into());
-                m.insert("at".into(), at.clone().into());
-                sent = Value::Object(m).to_string();
-            } else if t.contains("/Device/Frame/")
-                && let Ok(Value::Object(mut m)) = serde_json::from_str::<Value>(&body)
-            {
-                m.insert("advertised_at".into(), at.clone().into());
-                sent = Value::Object(m).to_string();
-            }
+            let sent = match frames.remove(&t) {
+                Some(d) => trunk::render_frame_doc(&self.stamp(d, xp_seq, &at)),
+                None => body.clone(),
+            };
             self.retained.insert(t.clone(), body);
             out.push((t, sent.into_bytes(), true));
         }
@@ -278,7 +358,12 @@ pub fn run(s: &Settings, mqtt_host: &str, mqtt_port: u16) {
     // earlier run (or by anyone): it is stale, and the caster erases it — the
     // publisher only ever erases what it sent itself.
     let replayed: Arc<Mutex<Vec<String>>> = Arc::default();
-    let readback: Vec<String> = ["Device/Frame/+", "Trunk/+", "Connection/+", "Crosspoint/+", "Booking/+", "Site/+", "Relay/+/+", "View/#"]
+    // The 0.7.0 per-device-frame / per-trunk / per-connection / per-crosspoint
+    // families are subscribed too, though this caster no longer writes them
+    // (contracts 0.8.0 folds them into `Frame/+`): whatever an older caster
+    // left there is replayed once at subscribe, held by nobody, and so erased
+    // as stale, once. Nothing writes them after that.
+    let readback: Vec<String> = ["Frame/+", "Device/Frame/+", "Trunk/+", "Connection/+", "Crosspoint/+", "Booking/+", "Site/+", "Relay/+/+", "View/#"]
         .iter()
         .map(|f| format!("{}{f}", trunk::caster_wildcard().trim_end_matches('#')))
         .collect();

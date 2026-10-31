@@ -28,10 +28,8 @@ Every topic is under `APK.audio/System/Protocols/`. Payload shapes are in `contr
 
 | Topic | Retained | What |
 |---|---|---|
-| `trunk/Device/Frame/{frame}` | yes | the frame's advertisement: protocol, site, casters (free, or trunked to a peer frame), port names and 6/8/16 labels, live ports, last connection. Leaves out `endpoint` and `seconds_since_last_connection` |
-| `trunk/Trunk/{trunk}` | yes | a link between a caster on frame A and a caster on frame B, its capacity, its connections and its end gains |
-| `trunk/Connection/{id}` | yes | one call: who, from/to frame and port, `direct` or `via`, its hops, its lease and park state |
-| `trunk/Crosspoint/{frame}` | yes | the frame's closed crosspoints (`U<nn>`/`C<n>`), whole, with `seq` and `at` |
+| `trunk/Frame/{frame}` | yes, at most once per `publish_ms` (1 s) pass when any of it changed | **one document per frame** (contracts 0.8.0, ROAD-3467) `{wire_version, frame, device?, trunks{}, connections{}, crosspoints?}`: `device` = the frame's advertisement (protocol, site, casters free or trunked to a peer frame, port names and 6/8/16 labels, live ports, last connection; no `endpoint`, no `seconds_since_last_connection`; `advertised_at` moves only when the device did); `trunks` = every trunk whose `a_frame` it is (capacity, connections, end gains); `connections` = every call whose `from_frame` it is (who, from/to frame and port, `direct`/`via`, hops, lease and park state); `crosspoints` = its closed crosspoints (`U<nn>`/`C<n>`) whole, with `seq`/`at` moving only when the set did. Erased when the frame has nothing left |
+| `trunk/Device/Frame/{frame}`, `trunk/Trunk/{trunk}`, `trunk/Connection/{id}`, `trunk/Crosspoint/{frame}` | — | the 0.7.0 per-thing documents, no longer written: whatever an older caster left is erased once on connect (the readback below finds it held by nobody) |
 | `trunk/Booking/{id}`, `trunk/Site/{slug}`, `trunk/Relay/{matrix}/{port}` | yes | bookings, the sites of `TRUNK-GLOBAL/sites.json`, relay bindings |
 | `trunk/View/{Status,Report,Regions,PhoneBook,Bandwidth,Captures,Presets,Productions,Globe}` | yes, sent only on change every `views_ms` (5 s) | the old runtime's GET-only views (`src/views.rs`): status, the run report (`{"markdown"}`), every site's local time and load, the phone book, voice bandwidth, the capture list, the fader's event presets, each production's counters, the trunk trend history. Shapes in `contracts/TRUNK.md` (Views) |
 | `trunk/View/Taps/{frame}`, `trunk/View/Capture/{id}` | yes, as above | one frame's tap strip (the gain on each closed crosspoint); one capture analysed (summary and hour / half-hour / quarter-hour buckets, no samples) |
@@ -50,8 +48,9 @@ simulators' panel leaves, restated so their panels do not expire).
 
 **The readback.** A retained document lives on the broker, not in the caster: if another client
 clears one (`mosquitto_pub -r -n`, a fixture cleanup), the caster would go on believing it had said
-it. So it subscribes to its own retained families (`Device/Frame/+`, `Trunk/+`, `Connection/+`,
-`Crosspoint/+`, `Booking/+`, `Site/+`, `Relay/+/+`, `View/#`); when one of them is emptied while the
+it. So it subscribes to its own retained families (`Frame/+`, `Booking/+`, `Site/+`, `Relay/+/+`,
+`View/#`, and the 0.7.0 `Device/Frame/+`, `Trunk/+`, `Connection/+`, `Crosspoint/+` so an older
+caster's leftovers are replayed, held by nobody and erased); when one of them is emptied while the
 caster still holds the document, the next pass says it again. Its own erasures arrive too and find
 nothing held. A new broker session (ConnAck) resends everything.
 

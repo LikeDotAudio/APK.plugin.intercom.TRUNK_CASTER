@@ -102,6 +102,7 @@ fn baked_data() -> Result<(), String> {
 fn contract_topics() -> Result<(), String> {
     use apkaudio_contracts::trunk as t;
     let e = |x: apkaudio_contracts::topics::TopicError| format!("{x:?}");
+    t::frame_doc_topic("dante-01").map_err(e)?;
     t::frame_topic("dante-01").map_err(e)?;
     t::trunk_topic("trunk-00001").map_err(e)?;
     t::connection_topic("sim-1-0001").map_err(e)?;
