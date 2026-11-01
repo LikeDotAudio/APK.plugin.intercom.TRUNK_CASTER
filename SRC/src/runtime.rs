@@ -324,15 +324,41 @@ impl Runtime {
     /// live calls and trunks up.
     pub fn regions(&self) -> Vec<serde_json::Value> {
         let utc = self.time_of_day();
+        // Indexed once (ROAD-3469): per site it rescanned every frame,
+        // connection and trunk, and per frame every connection again.
+        let mut by_site: HashMap<&str, Vec<&Frame>> = HashMap::new();
+        let mut sites_of: HashMap<&str, Vec<&str>> = HashMap::new();
+        for f in &self.state.frames {
+            by_site.entry(f.site.as_str()).or_default().push(f);
+            let v = sites_of.entry(f.id.as_str()).or_default();
+            if !v.contains(&f.site.as_str()) {
+                v.push(f.site.as_str());
+            }
+        }
+        // Each thing counts once per site it touches.
+        let count = |pairs: &mut dyn Iterator<Item = (&str, &str)>| {
+            let mut n: HashMap<&str, usize> = HashMap::new();
+            for (a, b) in pairs {
+                let mut hit: Vec<&str> = Vec::new();
+                for f in [a, b] {
+                    for site in sites_of.get(f).into_iter().flatten() {
+                        if !hit.contains(site) {
+                            hit.push(site);
+                        }
+                    }
+                }
+                for site in hit {
+                    *n.entry(site).or_default() += 1;
+                }
+            }
+            n
+        };
+        let calls = count(&mut self.state.connections.iter().map(|c| (c.from_frame.as_str(), c.to_frame.as_str())));
+        let trunks = count(&mut self.state.trunks.iter().map(|t| (t.a_frame.as_str(), t.b_frame.as_str())));
+        let live = self.state.live_ports_by_frame();
         let mut out = Vec::new();
         for s in &self.sites.sites {
-            let frames: Vec<&Frame> = self.state.frames.iter().filter(|f| f.site == s.name).collect();
-            if frames.is_empty() {
-                continue;
-            }
-            let ids: std::collections::HashSet<&str> = frames.iter().map(|f| f.id.as_str()).collect();
-            let calls = self.state.connections.iter().filter(|c| ids.contains(c.from_frame.as_str()) || ids.contains(c.to_frame.as_str())).count();
-            let trunks = self.state.trunks.iter().filter(|t| ids.contains(t.a_frame.as_str()) || ids.contains(t.b_frame.as_str())).count();
+            let Some(frames) = by_site.get(s.name.as_str()) else { continue };
             let local = DaySchedule::local_tod(utc, s.lon);
             let l = local as u64;
             out.push(serde_json::json!({
@@ -340,8 +366,9 @@ impl Runtime {
                 "lat": s.lat, "lon": s.lon, "frames": frames.len(),
                 "local_clock": format!("{:02}:{:02}", l / 3600, (l % 3600) / 60),
                 "load": self.fader.day.multiplier(local),
-                "calls": calls, "trunks": trunks,
-                "panels_live": frames.iter().map(|f| self.state.live_ports_of(&f.id).len()).sum::<usize>(),
+                "calls": calls.get(s.name.as_str()).copied().unwrap_or(0),
+                "trunks": trunks.get(s.name.as_str()).copied().unwrap_or(0),
+                "panels_live": frames.iter().map(|f| live.get(f.id.as_str()).map_or(0, BTreeMap::len)).sum::<usize>(),
             }));
         }
         out
@@ -514,7 +541,11 @@ impl Runtime {
             self.push_lines(&lines);
             let n = self.crosspoints.checkin(&self.state)?;
             self.note(format!("check-in: {n} frames restated, {} crosspoints closed", self.crosspoints.current.len()));
-            self.dirty = true;
+            // A check-in that found nothing moved leaves nothing to persist
+            // (ROAD-3469: it rewrote the whole state every two seconds, idle).
+            if !lines.is_empty() {
+                self.dirty = true;
+            }
         }
 
         if self.dirty && !self.headless && self.last_persist.elapsed() >= PERSIST_EVERY {
@@ -1186,7 +1217,8 @@ impl Runtime {
             by_frame.entry(x.frame.as_str()).or_default().push(x);
         }
         let voices = self.voices.lock().unwrap_or_else(|e| e.into_inner());
-        let strips: Vec<crate::sdk::TapStrip> = by_frame.into_iter().map(|(frame, xs)| self.tap_strip_of(frame, xs, &voices)).collect();
+        let who = self.who_by_connection();
+        let strips: Vec<crate::sdk::TapStrip> = by_frame.into_iter().map(|(frame, xs)| self.tap_strip_of(frame, xs, &voices, &who)).collect();
         crate::sdk::Taps {
             frames: strips.len(),
             crosspoints: strips.iter().map(|s| s.faders.len()).sum(),
@@ -1200,11 +1232,41 @@ impl Runtime {
         self.state.frame(frame)?;
         let xs: Vec<&crate::sdk::Crosspoint> = self.crosspoints.current.iter().filter(|x| x.frame == frame).collect();
         let voices = self.voices.lock().unwrap_or_else(|e| e.into_inner());
-        Some(self.tap_strip_of(frame, xs, &voices))
+        Some(self.tap_strip_of(frame, xs, &voices, &self.who_by_connection()))
     }
 
-    fn tap_strip_of(&self, frame: &str, mut xs: Vec<&crate::sdk::Crosspoint>, voices: &crate::voices::Voices) -> crate::sdk::TapStrip {
-        xs.sort_by(|a, b| (&a.input, &a.output).cmp(&(&b.input, &b.output)));
+    /// Every frame's tap strip, in frame order: `tap_strip` for each frame,
+    /// with the crosspoints grouped and the connections indexed once
+    /// (ROAD-3469; per frame it rescanned every crosspoint and, per
+    /// crosspoint, every connection).
+    pub fn tap_strips(&self) -> Vec<(String, crate::sdk::TapStrip)> {
+        let mut by_frame: HashMap<&str, Vec<&crate::sdk::Crosspoint>> = HashMap::new();
+        for x in &self.crosspoints.current {
+            by_frame.entry(x.frame.as_str()).or_default().push(x);
+        }
+        let voices = self.voices.lock().unwrap_or_else(|e| e.into_inner());
+        let who = self.who_by_connection();
+        self.state
+            .frames
+            .iter()
+            .map(|f| {
+                let xs = by_frame.get(f.id.as_str()).cloned().unwrap_or_default();
+                (f.id.clone(), self.tap_strip_of(&f.id, xs, &voices, &who))
+            })
+            .collect()
+    }
+
+    /// Who holds each connection (the first connection of an id, as `State::connection` finds it).
+    fn who_by_connection(&self) -> HashMap<&str, &str> {
+        let mut m = HashMap::with_capacity(self.state.connections.len());
+        for c in &self.state.connections {
+            m.entry(c.id.as_str()).or_insert(c.who.as_str());
+        }
+        m
+    }
+
+    fn tap_strip_of(&self, frame: &str, mut xs: Vec<&crate::sdk::Crosspoint>, voices: &crate::voices::Voices, who: &HashMap<&str, &str>) -> crate::sdk::TapStrip {
+        xs.sort_by(|a, b| (&a.input, &a.output, &a.connection).cmp(&(&b.input, &b.output, &b.connection)));
         let f = self.state.frame(frame);
         let site = f.map(|f| f.site.clone()).unwrap_or_default();
         crate::sdk::TapStrip {
@@ -1220,7 +1282,7 @@ impl Runtime {
                     input: x.input.clone(),
                     output: x.output.clone(),
                     connection: x.connection.clone(),
-                    who: self.state.connection(&x.connection).map(|c| c.who.clone()).unwrap_or_default(),
+                    who: who.get(x.connection.as_str()).map(|w| w.to_string()).unwrap_or_default(),
                     db: self.state.xp_gain_db(frame, &x.input, &x.output),
                 })
                 .collect(),
@@ -1554,11 +1616,12 @@ impl Runtime {
                 badge: None,
             })
         }
+        let frames = st.frame_index();
         for (key, name) in &st.port_names {
             let e = entry(&mut book, name);
             e.panels.push(key.clone());
             if let Some(frame) = key.split(':').next()
-                && let Some(f) = st.frame(frame) {
+                && let Some(f) = frames.get(frame) {
                     if !f.site.is_empty() && !e.sites.contains(&f.site) {
                         e.sites.push(f.site.clone());
                     }
@@ -2341,23 +2404,55 @@ impl Runtime {
         f
     }
 
+    /// `advertisement_of` from parts indexed once for every frame (`State::ad_parts`).
+    fn advertisement_with(&self, f: &Frame, parts: Option<&crate::routing::AdParts>, now_unix: u64, now_iso: &str) -> Frame {
+        let Some(p) = parts else { return self.advertisement_of(f, now_unix, now_iso) };
+        let mut f = f.clone();
+        f.caster_status = p.caster_ads.clone();
+        f.free_casters = p.free_casters;
+        f.port_names = p.port_names.clone();
+        f.port_labels = p.port_labels.clone();
+        f.live_ports = p.live_ports.clone();
+        f.last_connection = self.state.last_activity.get(&f.id).cloned();
+        f.seconds_since_last_connection =
+            if p.connected { Some(0) } else { f.last_connection.as_ref().map(|a| now_unix.saturating_sub(a.unix)) };
+        f.endpoint = Some(self.endpoint.clone());
+        f.advertised_at = now_iso.to_string();
+        f
+    }
+
     /// One JSON per frame in TRUNK-ADVERTISEMENT; only rewritten when
     /// something about the frame changed.
     pub fn write_advertisements(&mut self) -> io::Result<()> {
         let dir = self.layout.advertisement();
         let now = util::now_unix();
         let now_iso = util::iso(now);
-        let frames: Vec<Frame> = self.state.frames.clone();
-        let mut written = 0;
-        for f in &frames {
-            let ad = self.advertisement_of(f, now, &now_iso);
-            let key = serde_json::to_string(&(&ad.caster_status, &ad.port_names, &ad.live_ports, &ad.last_connection)).unwrap_or_default();
-            if self.advertised.get(&f.id) == Some(&key) {
-                continue;
+        let mut changed: Vec<(String, Frame)> = Vec::new();
+        {
+            let parts = self.state.ad_parts(None);
+            let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+            for f in &self.state.frames {
+                let p = parts.get(f.id.as_str());
+                let last = self.state.last_activity.get(&f.id);
+                // The key straight from the parts: the whole advertisement is built only when it moved.
+                let key = match p {
+                    Some(p) => serde_json::to_string(&(&p.caster_ads, &p.port_names, &p.live_ports, last)),
+                    None => {
+                        let ad = self.advertisement_of(f, now, &now_iso);
+                        serde_json::to_string(&(&ad.caster_status, &ad.port_names, &ad.live_ports, &ad.last_connection))
+                    }
+                }
+                .unwrap_or_default();
+                if self.advertised.get(&f.id) == Some(&key) || !seen.insert(f.id.as_str()) {
+                    continue;
+                }
+                changed.push((key, self.advertisement_with(f, p, now, &now_iso)));
             }
-            self.queue_json(dir.join(format!("{}.json", f.id)), &ad);
-            self.advertised.insert(f.id.clone(), key);
-            written += 1;
+        }
+        let written = changed.len();
+        for (key, ad) in changed {
+            self.queue_json(dir.join(format!("{}.json", ad.id)), &ad);
+            self.advertised.insert(ad.id.clone(), key);
         }
         if written > 0
             && let Ok(rd) = fs::read_dir(&dir) {
@@ -2408,10 +2503,11 @@ impl Runtime {
 
     /// Live calls touching each continent (a call counts for both ends).
     pub fn calls_per_continent(&self) -> BTreeMap<String, usize> {
+        let frames = self.state.frame_index();
         let mut m: BTreeMap<String, usize> = BTreeMap::new();
         for c in &self.state.connections {
-            let a = self.state.frame(&c.from_frame).and_then(|f| f.continent.clone()).unwrap_or_else(|| "Other".into());
-            let b = self.state.frame(&c.to_frame).and_then(|f| f.continent.clone()).unwrap_or_else(|| "Other".into());
+            let a = frames.get(c.from_frame.as_str()).and_then(|f| f.continent.clone()).unwrap_or_else(|| "Other".into());
+            let b = frames.get(c.to_frame.as_str()).and_then(|f| f.continent.clone()).unwrap_or_else(|| "Other".into());
             *m.entry(a.clone()).or_default() += 1;
             if b != a {
                 *m.entry(b).or_default() += 1;
@@ -2424,10 +2520,11 @@ impl Runtime {
     /// Overlord's submarine-cable view: (from, to, ocean) -> count. Calls
     /// that do not leave their continent are counted under their own name.
     pub fn continent_totals(&self) -> Vec<serde_json::Value> {
+        let frames = self.state.frame_index();
         let mut m: BTreeMap<(String, String), (usize, usize)> = BTreeMap::new();
         for c in &self.state.connections {
-            let a = self.state.frame(&c.from_frame).and_then(|f| f.continent.clone()).unwrap_or_else(|| "Other".into());
-            let b = self.state.frame(&c.to_frame).and_then(|f| f.continent.clone()).unwrap_or_else(|| "Other".into());
+            let a = frames.get(c.from_frame.as_str()).and_then(|f| f.continent.clone()).unwrap_or_else(|| "Other".into());
+            let b = frames.get(c.to_frame.as_str()).and_then(|f| f.continent.clone()).unwrap_or_else(|| "Other".into());
             let key = if a <= b { (a, b) } else { (b, a) };
             let e = m.entry(key).or_default();
             e.0 += 1;
@@ -2570,14 +2667,15 @@ impl Runtime {
     /// Every line with its lease: green time left, red when it may be dead.
     pub fn lines(&self) -> Vec<serde_json::Value> {
         let lease = self.fader.lease_seconds;
+        let frames = self.state.frame_index();
         let mut v: Vec<serde_json::Value> = self
             .state
             .connections
             .iter()
             .map(|c| {
                 let left = c.lease_left(self.sim_time, lease);
-                let fa = self.state.frame(&c.from_frame);
-                let fb = self.state.frame(&c.to_frame);
+                let fa = frames.get(c.from_frame.as_str()).copied();
+                let fb = frames.get(c.to_frame.as_str()).copied();
                 serde_json::json!({
                     "id": c.id, "who": c.who, "from": c.from_frame, "to": c.to_frame,
                     "from_site": fa.map(|f| f.site.clone()), "to_site": fb.map(|f| f.site.clone()),
@@ -2601,9 +2699,20 @@ impl Runtime {
 
     /// Current advertisements as the SDK sees them.
     pub fn advertisements(&self) -> Vec<Frame> {
+        self.advertisements_for(None)
+    }
+
+    /// The advertisements of `only` these frames (all of them for None), in frame order.
+    pub fn advertisements_for(&self, only: Option<&std::collections::HashSet<String>>) -> Vec<Frame> {
         let now = util::now_unix();
         let now_iso = util::iso(now);
-        self.state.frames.iter().map(|f| self.advertisement_of(f, now, &now_iso)).collect()
+        let parts = self.state.ad_parts(only);
+        self.state
+            .frames
+            .iter()
+            .filter(|f| only.is_none_or(|o| o.contains(&f.id)))
+            .map(|f| self.advertisement_with(f, parts.get(f.id.as_str()), now, &now_iso))
+            .collect()
     }
 
     pub fn mark_dirty(&mut self) {

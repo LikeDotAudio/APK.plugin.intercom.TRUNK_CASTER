@@ -121,10 +121,8 @@ pub fn documents(rt: &Runtime) -> BTreeMap<String, String> {
     put(&["Presets"], serde_json::to_value(presets(&rt.fader)).unwrap_or(Value::Null));
     put(&["Productions"], serde_json::to_value(rt.production_samples()).unwrap_or(Value::Null));
     put(&["Globe"], globe_trends(rt));
-    for f in &rt.state.frames {
-        if let Some(strip) = rt.tap_strip(&f.id) {
-            put(&["Taps", &f.id], serde_json::to_value(strip).unwrap_or(Value::Null));
-        }
+    for (frame, strip) in rt.tap_strips() {
+        put(&["Taps", &frame], serde_json::to_value(strip).unwrap_or(Value::Null));
     }
     out
 }

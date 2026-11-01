@@ -74,6 +74,19 @@ pub struct CrossCheck {
     pub failures: Vec<String>,
 }
 
+/// One frame's advertisement parts (`State::ad_parts`).
+#[derive(Debug, Clone, Default)]
+pub struct AdParts {
+    pub casters: usize,
+    pub caster_ads: Vec<CasterAd>,
+    pub free_casters: usize,
+    pub port_names: BTreeMap<String, String>,
+    pub port_labels: BTreeMap<String, Label>,
+    pub live_ports: BTreeMap<String, String>,
+    /// Carries a connection now (`seconds_since_last` is then 0).
+    pub connected: bool,
+}
+
 /// FNV-1a: the via index hashes frame ids and position pairs thousands
 /// of times per search, where the default SipHash costs more than the search.
 #[derive(Default, Clone, Copy)]
@@ -409,6 +422,15 @@ impl State {
     pub fn frame(&self, id: &str) -> Option<&Frame> {
         self.frames.iter().find(|f| f.id == id)
     }
+    /// `frame` for many lookups: every frame by id (the first of an id, as
+    /// `frame` finds it), built once instead of a scan per lookup.
+    pub fn frame_index(&self) -> HashMap<&str, &Frame> {
+        let mut m = HashMap::with_capacity(self.frames.len());
+        for f in &self.frames {
+            m.entry(f.id.as_str()).or_insert(f);
+        }
+        m
+    }
     pub fn trunk(&self, id: &str) -> Option<&Trunk> {
         self.trunks.iter().find(|t| t.id == id)
     }
@@ -451,6 +473,87 @@ impl State {
                 }
             })
             .collect()
+    }
+
+    /// Every frame's advertisement parts at once (ROAD-3469): one sweep over
+    /// the trunks, names, labels and connections instead of one per frame.
+    /// The per-frame helpers above (`caster_ads`, `free_casters`,
+    /// `port_names_of`, `labels_of`, `live_ports_of`, `seconds_since_last`)
+    /// each rescan the whole state, so calling them for all ~700 frames was
+    /// O(frames × state) — most of the caster's idle CPU. Same answers, in
+    /// the same order, for every frame in `self.frames`.
+    /// `only`: just these frames (the sweep still reads everything, but
+    /// builds nothing for the rest).
+    pub fn ad_parts(&self, only: Option<&HashSet<String>>) -> HashMap<&str, AdParts> {
+        let mut out: HashMap<&str, AdParts> = HashMap::with_capacity(only.map_or(self.frames.len(), HashSet::len));
+        for f in self.frames.iter().filter(|f| only.is_none_or(|o| o.contains(&f.id))) {
+            out.entry(f.id.as_str()).or_insert_with(|| AdParts { casters: f.casters, ..Default::default() });
+        }
+        // The first trunk on each (frame, caster), and how many trunks touch a frame.
+        let mut on: HashMap<(&str, usize), &Trunk> = HashMap::new();
+        for t in &self.trunks {
+            on.entry((t.a_frame.as_str(), t.a_caster)).or_insert(t);
+            if let Some(p) = out.get_mut(t.a_frame.as_str()) {
+                p.free_casters += 1;
+            }
+            if t.b_frame != t.a_frame {
+                on.entry((t.b_frame.as_str(), t.b_caster)).or_insert(t);
+                if let Some(p) = out.get_mut(t.b_frame.as_str()) {
+                    p.free_casters += 1;
+                }
+            }
+        }
+        for (frame, p) in out.iter_mut() {
+            // `free_casters` held the used count until here.
+            p.free_casters = p.casters.saturating_sub(p.free_casters);
+            p.caster_ads = (0..p.casters)
+                .map(|i| {
+                    let t = on.get(&(*frame, i)).copied();
+                    CasterAd {
+                        index: i,
+                        state: if t.is_some() { "trunked" } else { "free" }.to_string(),
+                        trunk: t.map(|t| t.id.clone()),
+                        peer_frame: t.and_then(|t| t.peer_of(frame)).map(String::from),
+                    }
+                })
+                .collect();
+        }
+        // "frame:port" keys: every prefix up to a colon that names a frame.
+        fn split(key: &str) -> impl Iterator<Item = (&str, &str)> {
+            key.match_indices(':').map(move |(i, _)| (&key[..i], &key[i + 1..]))
+        }
+        for (k, v) in &self.port_names {
+            for (frame, port) in split(k) {
+                if let Some(p) = out.get_mut(frame) {
+                    p.port_names.insert(port.to_string(), v.clone());
+                }
+            }
+        }
+        for (k, v) in &self.port_labels {
+            for (frame, port) in split(k) {
+                if let Some(p) = out.get_mut(frame) {
+                    p.port_labels.insert(port.to_string(), v.clone());
+                }
+            }
+        }
+        for (frame, live) in self.live_ports_by_frame() {
+            if let Some(p) = out.get_mut(frame) {
+                p.live_ports = live;
+                p.connected = true;
+            }
+        }
+        out
+    }
+
+    /// `live_ports_of` for every frame that carries a connection, in one
+    /// sweep; a frame absent here carries none.
+    pub fn live_ports_by_frame(&self) -> HashMap<&str, BTreeMap<String, String>> {
+        let mut out: HashMap<&str, BTreeMap<String, String>> = HashMap::new();
+        for c in &self.connections {
+            out.entry(c.from_frame.as_str()).or_default().insert(crate::crosspoints::user_port(c.from_port), c.who.clone());
+            out.entry(c.to_frame.as_str()).or_default().insert(crate::crosspoints::user_port(c.to_port), c.who.clone());
+        }
+        out
     }
 
     /// User ports on `frame` currently in a conversation.

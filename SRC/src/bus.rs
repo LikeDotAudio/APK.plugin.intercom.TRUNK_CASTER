@@ -13,11 +13,20 @@
 //! deltas, GPIO, labels, gains, relay events) goes out once, unretained, as
 //! an event, in sequence order.
 //!
+//! ONLY WHAT MOVED IS BUILT (ROAD-3469). Building, rendering and comparing
+//! all ~710 frame documents every pass kept the caster at 65-98% CPU with
+//! its fader stopped. A pass first compares the state a frame document is
+//! made of (frames, trunks, connections, crosspoints, port names / labels,
+//! last activity) with the copy it kept, by plain equality, and builds only
+//! the frames whose share of it differs; an idle pass builds nothing. What
+//! goes out is unchanged: the same documents, the same topics, at most once
+//! per pass (`an_incremental_pass_says_what_a_full_pass_says`).
+//!
 //! WHAT A DOCUMENT LEAVES OUT. `endpoint` (the bus is the endpoint, contract)
 //! and `seconds_since_last_connection`, which changes every second and would
 //! make every frame "changed" on every pass; `last_connection.unix` carries it.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -26,6 +35,8 @@ use rumqttc::QoS;
 use serde_json::Value;
 
 use crate::runtime::Runtime;
+use crate::sdk::labels::Label;
+use crate::sdk::{Connection, Crosspoint, Frame, LastActivity, Trunk};
 use crate::sdk::folders::Layout;
 use crate::{Settings, self_test};
 
@@ -41,6 +52,84 @@ pub struct Publisher {
     /// frame document restated for a connection keeps the stamps of the
     /// parts that did not move (a reader compares parts, not documents).
     stamps: HashMap<String, Stamps>,
+    /// What the frame documents were last built from (ROAD-3469). A pass
+    /// compares the runtime's frames, trunks, connections, crosspoints, port
+    /// names / labels and last activity with this copy (plain equality: no
+    /// JSON, no allocation while nothing moved) and rebuilds, renders and
+    /// compares only the frames whose inputs differ. None: rebuild them all.
+    seen: Option<Seen>,
+    /// Frames rebuilt on the next pass whatever their inputs say (a frame
+    /// document someone else erased, `forget`).
+    force: HashSet<String>,
+    /// The frames that had a document when they were last built: a held
+    /// frame topic outside this set is not this caster's to keep.
+    built: HashSet<String>,
+}
+
+/// The runtime state the frame documents are built from, as last seen.
+#[derive(Default)]
+struct Seen {
+    frames: Vec<Frame>,
+    trunks: Vec<Trunk>,
+    connections: Vec<Connection>,
+    crosspoints: HashSet<Crosspoint>,
+    xp_seq: u64,
+    port_names: BTreeMap<String, String>,
+    port_labels: BTreeMap<String, Label>,
+    last_activity: BTreeMap<String, LastActivity>,
+}
+
+/// The frames whose share of `old` → `new` differs, by the frames each item
+/// feeds (`feeds`); false when nothing differs.
+fn changed_items<'a, T: PartialEq>(old: &'a [T], new: &'a [T], feeds: impl Fn(&'a T) -> [&'a str; 2], dirty: &mut HashSet<String>) -> bool {
+    if old == new {
+        return false;
+    }
+    let group = |xs: &'a [T]| {
+        let mut m: HashMap<&'a str, Vec<&'a T>> = HashMap::new();
+        for x in xs {
+            let [a, b] = feeds(x);
+            m.entry(a).or_default().push(x);
+            if b != a {
+                m.entry(b).or_default().push(x);
+            }
+        }
+        m
+    };
+    let (was, now) = (group(old), group(new));
+    for (f, xs) in &was {
+        if now.get(f) != Some(xs) {
+            dirty.insert(f.to_string());
+        }
+    }
+    dirty.extend(now.keys().filter(|f| !was.contains_key(*f)).map(|f| f.to_string()));
+    true
+}
+
+/// The same for a keyed map: the frame is the key itself (`keyed`), or every
+/// prefix of a `frame:port` key up to a colon.
+fn changed_keys<V: PartialEq>(old: &BTreeMap<String, V>, new: &BTreeMap<String, V>, keyed: bool, dirty: &mut HashSet<String>) -> bool {
+    if old == new {
+        return false;
+    }
+    let mut mark = |k: &str| {
+        if keyed {
+            dirty.insert(k.to_string());
+        } else {
+            dirty.extend(k.match_indices(':').map(|(i, _)| k[..i].to_string()));
+        }
+    };
+    for (k, v) in old {
+        if new.get(k) != Some(v) {
+            mark(k);
+        }
+    }
+    for k in new.keys() {
+        if !old.contains_key(k) {
+            mark(k);
+        }
+    }
+    true
 }
 
 #[derive(Default)]
@@ -65,7 +154,78 @@ impl Publisher {
     /// holds the document: forget having sent it, so the next pass says it
     /// again. True when the caster did hold it.
     pub fn forget(&mut self, topic: &str) -> bool {
-        self.retained.remove(topic).is_some()
+        let held = self.retained.remove(topic).is_some();
+        if held && let Some(f) = trunk::parse_frame_doc_topic(topic) {
+            self.force.insert(f);
+        }
+        held
+    }
+
+    /// A new broker session: forget everything said, so the next pass says
+    /// every retained document again.
+    pub fn clear(&mut self) {
+        self.retained.clear();
+        self.seen = None;
+    }
+
+    /// A pass that rebuilds every frame (what every pass did before
+    /// ROAD-3469): the reference the incremental pass is tested against.
+    #[cfg(test)]
+    pub fn pass_full(&mut self, rt: &Runtime) -> Vec<Publication> {
+        self.seen = None;
+        self.pass(rt)
+    }
+
+    /// Which frames' documents may have changed since the last pass (None:
+    /// all of them), and remember what they are built from now.
+    fn dirty_frames(&mut self, rt: &Runtime) -> Option<HashSet<String>> {
+        let st = &rt.state;
+        let xp = &rt.crosspoints.current;
+        let Some(seen) = self.seen.as_mut() else {
+            self.seen = Some(Seen {
+                frames: st.frames.clone(),
+                trunks: st.trunks.clone(),
+                connections: st.connections.clone(),
+                crosspoints: xp.clone(),
+                xp_seq: rt.crosspoints.seq,
+                port_names: st.port_names.clone(),
+                port_labels: st.port_labels.clone(),
+                last_activity: st.last_activity.clone(),
+            });
+            self.force.clear();
+            return None;
+        };
+        let mut dirty = std::mem::take(&mut self.force);
+        if changed_items(&seen.frames, &st.frames, |f| [f.id.as_str(); 2], &mut dirty) {
+            seen.frames = st.frames.clone();
+        }
+        if changed_items(&seen.trunks, &st.trunks, |t| [t.a_frame.as_str(), t.b_frame.as_str()], &mut dirty) {
+            seen.trunks = st.trunks.clone();
+        }
+        if changed_items(&seen.connections, &st.connections, |c| [c.from_frame.as_str(), c.to_frame.as_str()], &mut dirty) {
+            seen.connections = st.connections.clone();
+        }
+        // The set changes only in `Crosspoints::sync`, which numbers every
+        // crosspoint it opens or closes: an unchanged seq is an unchanged set,
+        // and the 15-30 thousand crosspoints need not be hashed to know it.
+        if rt.crosspoints.seq != seen.xp_seq || seen.crosspoints.len() != xp.len() {
+            seen.xp_seq = rt.crosspoints.seq;
+            if seen.crosspoints != *xp {
+                // A set: a crosspoint that came or went is its frame's change.
+                dirty.extend(seen.crosspoints.symmetric_difference(xp).map(|x| x.frame.clone()));
+                seen.crosspoints = xp.clone();
+            }
+        }
+        if changed_keys(&seen.port_names, &st.port_names, false, &mut dirty) {
+            seen.port_names = st.port_names.clone();
+        }
+        if changed_keys(&seen.port_labels, &st.port_labels, false, &mut dirty) {
+            seen.port_labels = st.port_labels.clone();
+        }
+        if changed_keys(&seen.last_activity, &st.last_activity, true, &mut dirty) {
+            seen.last_activity = st.last_activity.clone();
+        }
+        Some(dirty)
     }
 
     /// Every frame's folded state (contracts 0.8.0, `trunk/Frame/{frame}`),
@@ -75,11 +235,20 @@ impl Publisher {
     /// frame with nothing (no device of its own, no trunk, connection or
     /// closed crosspoint) has no document.
     pub fn frame_docs(rt: &Runtime) -> BTreeMap<String, trunk::FrameDoc> {
+        Self::frame_docs_for(rt, None)
+    }
+
+    /// `frame_docs` for `only` these frames (all for None).
+    fn frame_docs_for(rt: &Runtime, only: Option<&HashSet<String>>) -> BTreeMap<String, trunk::FrameDoc> {
+        let want = |f: &str| only.is_none_or(|o| o.contains(f));
         let mut out: BTreeMap<String, trunk::FrameDoc> = BTreeMap::new();
+        if only.is_some_and(HashSet::is_empty) {
+            return out;
+        }
         fn at<'a>(out: &'a mut BTreeMap<String, trunk::FrameDoc>, frame: &str) -> &'a mut trunk::FrameDoc {
             out.entry(frame.to_string()).or_insert_with(|| trunk::FrameDoc { frame: frame.to_string(), ..Default::default() })
         }
-        for mut f in rt.advertisements() {
+        for mut f in rt.advertisements_for(only) {
             f.endpoint = None;
             f.seconds_since_last_connection = None;
             let mut v = serde_json::to_value(&f).unwrap_or(Value::Null);
@@ -90,23 +259,25 @@ impl Publisher {
             }
             at(&mut out, &f.id).device = Some(v);
         }
-        for t in &rt.state.trunks {
+        for t in rt.state.trunks.iter().filter(|t| want(&t.a_frame)) {
             if let Some(v) = value(t) {
                 at(&mut out, &t.a_frame).trunks.insert(t.id.clone(), v);
             }
         }
-        for c in &rt.state.connections {
+        for c in rt.state.connections.iter().filter(|c| want(&c.from_frame)) {
             if let Some(v) = value(c) {
                 at(&mut out, &c.from_frame).connections.insert(c.id.clone(), v);
             }
         }
-        // Crosspoints: each frame's closed set, whole, in (input, output) order.
+        // Crosspoints: each frame's closed set, whole, in (input, output) order,
+        // ties by connection: the set's own order is arbitrary and would
+        // otherwise reorder (and so "change") a document nothing moved in.
         let mut by_frame: BTreeMap<&str, Vec<&crate::sdk::Crosspoint>> = BTreeMap::new();
-        for x in &rt.crosspoints.current {
+        for x in rt.crosspoints.current.iter().filter(|x| want(&x.frame)) {
             by_frame.entry(x.frame.as_str()).or_default().push(x);
         }
         for (frame, mut xs) in by_frame {
-            xs.sort_by(|a, b| (&a.input, &a.output).cmp(&(&b.input, &b.output)));
+            xs.sort_by(|a, b| (&a.input, &a.output, &a.connection).cmp(&(&b.input, &b.output, &b.connection)));
             let closed: Vec<Value> =
                 xs.iter().map(|x| serde_json::json!({"input": x.input, "output": x.output, "connection": x.connection})).collect();
             at(&mut out, frame).crosspoints = Some(serde_json::json!({"frame": frame, "closed": closed}));
@@ -117,7 +288,7 @@ impl Publisher {
     }
 
     /// Every retained document but the frames', keyed by topic.
-    fn other_documents(rt: &Runtime) -> BTreeMap<String, String> {
+    pub(crate) fn other_documents(rt: &Runtime) -> BTreeMap<String, String> {
         let mut out = BTreeMap::new();
         let mut put = |topic: Result<(String, bool), apkaudio_contracts::topics::TopicError>, body: Option<String>| {
             if let (Ok((t, _)), Some(b)) = (topic, body) {
@@ -184,15 +355,33 @@ impl Publisher {
     /// ones, and every event newer than the last one sent.
     pub fn pass(&mut self, rt: &Runtime) -> Vec<Publication> {
         let mut out = Vec::new();
-        let mut now = Self::other_documents(rt);
-        let mut frames: HashMap<String, trunk::FrameDoc> = HashMap::new();
-        for (frame, d) in Self::frame_docs(rt) {
-            if let Ok((t, _)) = trunk::frame_doc_topic(&frame) {
-                now.insert(t.clone(), trunk::render_frame_doc(&d));
-                frames.insert(t, d);
+        let dirty = self.dirty_frames(rt);
+        let rebuilt = |f: &str| dirty.as_ref().is_none_or(|d| d.contains(f));
+        let frames = Self::frame_docs_for(rt, dirty.as_ref());
+        match &dirty {
+            None => self.built = frames.keys().cloned().collect(),
+            Some(d) => {
+                for f in d {
+                    if frames.contains_key(f) {
+                        self.built.insert(f.clone());
+                    } else {
+                        self.built.remove(f);
+                    }
+                }
             }
         }
-        let gone: Vec<String> = self.retained.keys().filter(|t| !now.contains_key(*t)).cloned().collect();
+        let other = Self::other_documents(rt);
+        // What left: a held frame document whose frame was rebuilt and has
+        // none now; any other held document the runtime no longer implies.
+        let gone: Vec<String> = self
+            .retained
+            .keys()
+            .filter(|t| match trunk::parse_frame_doc_topic(t) {
+                Some(f) => if rebuilt(&f) { !frames.contains_key(&f) } else { !self.built.contains(&f) },
+                None => !other.contains_key(*t),
+            })
+            .cloned()
+            .collect();
         for t in gone {
             self.retained.remove(&t);
             if let Some(f) = trunk::parse_frame_doc_topic(&t) {
@@ -202,42 +391,58 @@ impl Publisher {
         }
         let xp_seq = rt.crosspoints.seq;
         let at = crate::util::now_iso();
-        for (t, body) in now {
+        // In topic order, as one map of every document would give them.
+        let mut changed: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+        for (t, body) in other {
             if self.retained.get(&t) == Some(&body) {
                 continue;
             }
-            let sent = match frames.remove(&t) {
-                Some(d) => trunk::render_frame_doc(&self.stamp(d, xp_seq, &at)),
-                None => body.clone(),
-            };
-            self.retained.insert(t.clone(), body);
-            out.push((t, sent.into_bytes(), true));
+            changed.insert(t.clone(), body.clone().into_bytes());
+            self.retained.insert(t, body);
         }
+        for (frame, d) in frames {
+            let Ok((t, _)) = trunk::frame_doc_topic(&frame) else { continue };
+            let body = trunk::render_frame_doc(&d);
+            if self.retained.get(&t) == Some(&body) {
+                continue;
+            }
+            let sent = trunk::render_frame_doc(&self.stamp(d, xp_seq, &at));
+            changed.insert(t.clone(), sent.into_bytes());
+            self.retained.insert(t, body);
+        }
+        out.extend(changed.into_iter().map(|(t, b)| (t, b, true)));
         self.events(rt, &mut out);
         out
     }
 
     fn events(&mut self, rt: &Runtime, out: &mut Vec<Publication>) {
-        let mut emit = |kind: &'static str, items: Vec<(u64, Option<String>)>| {
+        fn emit<'a, E: serde::Serialize + 'a>(
+            seqs: &mut BTreeMap<&'static str, u64>,
+            out: &mut Vec<Publication>,
+            kind: &'static str,
+            items: impl Iterator<Item = (u64, &'a E)>,
+        ) {
             let Ok((topic, _)) = trunk::event_topic(kind) else { return };
-            let last = self.seq.get(kind).copied();
+            let last = seqs.get(kind).copied();
             let mut high = last.unwrap_or(0);
-            for (seq, body) in items {
+            for (seq, e) in items {
                 // The first pass after boot sends nothing old: events are news.
+                // Only news is serialized (ROAD-3469: the whole backlog was, every pass).
                 if last.is_some_and(|l| seq > l)
-                    && let Some(b) = body
+                    && let Some(b) = doc(e)
                 {
                     out.push((topic.clone(), b.into_bytes(), false));
                 }
                 high = high.max(seq);
             }
-            self.seq.insert(kind, high);
-        };
-        emit("Crosspoint", rt.crosspoints.recent.iter().map(|e| (e.seq, doc(e))).collect());
-        emit("Gpio", rt.recent_gpio.iter().map(|e| (e.seq, doc(e))).collect());
-        emit("Label", rt.recent_labels.iter().map(|e| (e.seq, doc(e))).collect());
-        emit("Gain", rt.recent_gains.iter().map(|e| (e.seq, doc(e))).collect());
-        emit("Relay", rt.recent_relay_events.iter().map(|e| (e.seq, doc(e))).collect());
+            seqs.insert(kind, high);
+        }
+        let seqs = &mut self.seq;
+        emit(seqs, out, "Crosspoint", rt.crosspoints.recent.iter().map(|e| (e.seq, e)));
+        emit(seqs, out, "Gpio", rt.recent_gpio.iter().map(|e| (e.seq, e)));
+        emit(seqs, out, "Label", rt.recent_labels.iter().map(|e| (e.seq, e)));
+        emit(seqs, out, "Gain", rt.recent_gains.iter().map(|e| (e.seq, e)));
+        emit(seqs, out, "Relay", rt.recent_relay_events.iter().map(|e| (e.seq, e)));
     }
 }
 
@@ -426,7 +631,7 @@ pub fn run(s: &Settings, mqtt_host: &str, mqtt_port: u16) {
             let _ = std::fs::remove_file(p);
         }
         if resend.swap(false, std::sync::atomic::Ordering::Relaxed) {
-            publisher.retained.clear();
+            publisher.clear();
             views.clear();
         }
         let gone: Vec<String> = std::mem::take(&mut *erased.lock().unwrap_or_else(|e| e.into_inner()));

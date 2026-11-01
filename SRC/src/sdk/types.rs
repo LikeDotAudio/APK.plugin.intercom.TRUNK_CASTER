@@ -177,7 +177,7 @@ pub fn vendor_badge(vendor: &str) -> Badge {
 }
 
 /// A caster (trunk port) as advertised.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct CasterAd {
     pub index: usize,
     /// "free" or "trunked".
@@ -190,7 +190,7 @@ pub struct CasterAd {
 
 /// A frame advertised by the runtime. Identity is `<protocol>-<nn>`.
 /// This is the JSON one device posts about itself in TRUNK-ADVERTISEMENT.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Frame {
     pub wire_version: u32,
     pub id: String,
@@ -570,7 +570,7 @@ pub struct RenameDispatch {
 }
 
 /// When a frame last carried a connection.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct LastActivity {
     pub at: String,
     pub unix: u64,
@@ -593,7 +593,7 @@ pub struct Hop {
     pub to: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Connection {
     pub id: String,
     pub who: String,
@@ -688,7 +688,7 @@ pub struct Reply {
 }
 
 /// A trunk link between two casters.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Trunk {
     pub id: String,
     pub a_frame: String,

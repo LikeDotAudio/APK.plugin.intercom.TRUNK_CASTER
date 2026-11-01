@@ -470,3 +470,227 @@ fn bus_load_of_a_running_fader() {
     }
     let _ = std::fs::remove_dir_all(root);
 }
+
+/// ROAD-3469: the incremental pass (only frames whose inputs moved are
+/// rebuilt) says exactly what a pass rebuilding every frame says, pass after
+/// pass, through a running fader, commands, a forgotten document and a stop.
+#[test]
+fn an_incremental_pass_says_what_a_full_pass_says() {
+    let (mut rt, root) = runtime("incremental");
+    rt.quick_fader(Some(60.0), Some(true)).unwrap();
+    let (mut inc, mut full) = (Publisher::default(), Publisher::default());
+    let sorted = |mut v: Vec<crate::bus::Publication>| {
+        // Erasures come first in no particular order; the rest in topic order.
+        let n = v.iter().take_while(|(_, b, r)| *r && b.is_empty()).count();
+        v[..n].sort();
+        // The stamps (`advertised_at`, crosspoints `at`) are wall-clock: compare the documents unstamped.
+        v.into_iter()
+            .map(|(t, b, r)| match trunk::parse_frame_doc(std::str::from_utf8(&b).unwrap_or("")).ok() {
+                Some(d) if !b.is_empty() => (t, trunk::render_frame_doc(&unstamped(d)).into_bytes(), r),
+                _ => (t, b, r),
+            })
+            .collect::<Vec<_>>()
+    };
+    fn unstamped(mut d: trunk::FrameDoc) -> trunk::FrameDoc {
+        if let Some(Value::Object(m)) = d.device.as_mut() {
+            m.remove("advertised_at");
+        }
+        if let Some(Value::Object(m)) = d.crosspoints.as_mut() {
+            m.remove("at");
+        }
+        d
+    }
+    let (a, b) = (rt.state.frames[0].id.clone(), rt.state.frames[3].id.clone());
+    let mut moved = 0usize;
+    for i in 0..60 {
+        rt.tick(1.0).unwrap();
+        match i {
+            12 => drop(command(&mut rt, serde_json::json!({"id": "i-1", "verb": "connect", "args": {"who": "X", "from": a, "to": b}}))),
+            24 => drop(command(&mut rt, serde_json::json!({"id": "i-2", "verb": "release", "args": {"connection": "i-1"}}))),
+            36 => {
+                let t = trunk::frame_doc_topic(&a).unwrap().0;
+                assert_eq!(inc.forget(&t), full.forget(&t));
+            }
+            48 => drop(rt.quick_fader(None, Some(false)).unwrap()),
+            _ => {}
+        }
+        if i % 3 == 0 {
+            let (x, y) = (sorted(inc.pass(&rt)), sorted(full.pass_full(&rt)));
+            moved += x.len();
+            assert_eq!(x.iter().map(|p| &p.0).collect::<Vec<_>>(), y.iter().map(|p| &p.0).collect::<Vec<_>>(), "pass {i}: the same topics");
+            assert!(x == y, "pass {i}: the same documents");
+            assert_eq!(inc.retained, full.retained, "pass {i}: the same held state");
+        }
+    }
+    assert!(moved > 0, "the fader moved something");
+    // Stopped and settled: nothing to say.
+    for _ in 0..8 {
+        rt.quick_fader(Some(0.0), Some(false)).unwrap();
+        rt.tick(1.0).unwrap();
+        inc.pass(&rt);
+    }
+    assert!(inc.pass(&rt).is_empty(), "an idle pass says nothing");
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// ROAD-3469: the crosspoint lines built from the index (sync, check-in) are
+/// the lines built by scanning the state, crosspoint for crosspoint.
+#[test]
+fn indexed_crosspoint_lines_match_the_scanned_ones() {
+    use crate::crosspoints::{CrosspointLog, Lookup};
+    use crate::sdk::wardbeck::Switch;
+    let (mut rt, root) = runtime("lookup");
+    rt.quick_fader(Some(60.0), Some(true)).unwrap();
+    for _ in 0..30 {
+        rt.tick(1.0).unwrap();
+    }
+    let (direct, indexed) = (Lookup::direct(&rt.state), Lookup::indexed(&rt.state));
+    let xs = CrosspointLog::derive_in(&direct);
+    assert!(!xs.is_empty(), "the fader closed crosspoints");
+    assert_eq!(xs, CrosspointLog::derive_in(&indexed));
+    assert_eq!(rt.crosspoints.derive_e2e_in(&direct), rt.crosspoints.derive_e2e_in(&indexed));
+    for x in &xs {
+        let (a, b) = (rt.crosspoints.wb_line_in(&direct, x, Switch::Close), rt.crosspoints.wb_line_in(&indexed, x, Switch::Close));
+        assert_eq!(a.to_string(), b.to_string());
+    }
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// ROAD-3469: what one pass of the agent's loop costs, on the real shape and
+/// seed, with the fader RUNNING (busy) and then STOPPED (idle). Warms a day up
+/// first (APK_PASS_COST_WARM ticks of 250 ms at the fader's speed, default
+/// 1200), then times APK_PASS_COST_N (default 40) loop iterations of each
+/// (busy; drain = stopped with the clock still running, leases running out;
+/// idle = stopped at speed 0):
+/// tick (+ flush), the publish pass, the views pass. No sleeping: CPU time only.
+///   cargo test --release -p apkaudio-trunk_caster -- --ignored --nocapture pass_cost
+#[test]
+#[ignore]
+fn pass_cost_busy_and_idle() {
+    let env = |k: &str, d: u64| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
+    let (warm_n, n) = (env("APK_PASS_COST_WARM", 1200), env("APK_PASS_COST_N", 40));
+    let s = crate::Settings::from_ini(crate::CONFIG_INI).unwrap();
+    let root = std::env::temp_dir().join(format!("apk-trunk-caster-cost-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    crate::seed::lay(&root).unwrap();
+    let fader = root.join("TRUNK-SIMULATOR/fader.json");
+    let mut f: Value = serde_json::from_str(&std::fs::read_to_string(&fader).unwrap()).unwrap();
+    f["running"] = true.into();
+    f["day"]["start_hour"] = 15.0.into();
+    std::fs::write(&fader, f.to_string()).unwrap();
+    let mut rt = Runtime::boot(crate::sdk::folders::Layout::new(&root), s.shape, "test".into(), "HQ".into()).unwrap();
+    let mut publisher = Publisher::default();
+    let mut views = crate::views::ViewPublisher::default();
+    for i in 0..warm_n {
+        rt.tick(0.25).unwrap();
+        for p in Runtime::flush(rt.take_writes()) {
+            let _ = std::fs::remove_file(p);
+        }
+        if i % 4 == 0 {
+            publisher.pass(&rt);
+        }
+    }
+    views.pass(&rt);
+    let measure = |rt: &mut Runtime, publisher: &mut Publisher, views: &mut crate::views::ViewPublisher, label: &str| {
+        let (mut tick, mut publish, mut view) = (Duration::ZERO, Duration::ZERO, Duration::ZERO);
+        let mut msgs = 0usize;
+        for _ in 0..n {
+            let t = Instant::now();
+            rt.tick(0.25).unwrap();
+            for p in Runtime::flush(rt.take_writes()) {
+                let _ = std::fs::remove_file(p);
+            }
+            tick += t.elapsed();
+            let t = Instant::now();
+            msgs += publisher.pass(rt).len();
+            publish += t.elapsed();
+            let t = Instant::now();
+            msgs += views.pass(rt).len();
+            view += t.elapsed();
+        }
+        let us = |d: Duration| d.as_secs_f64() * 1e6 / n as f64;
+        println!(
+            "{label:>5}: tick {:>9.0} µs   publish pass {:>9.0} µs   views pass {:>9.0} µs   ({} frames, {} connections, {} crosspoints, {:.1} msgs/iteration)",
+            us(tick), us(publish), us(view), rt.state.frames.len(), rt.state.connections.len(), rt.crosspoints.current.len(), msgs as f64 / n as f64
+        );
+    };
+    measure(&mut rt, &mut publisher, &mut views, "busy");
+    rt.quick_fader(None, Some(false)).unwrap();
+    // Let the stop settle (a fader change restates once).
+    for _ in 0..8 {
+        rt.tick(0.25).unwrap();
+        let _ = Runtime::flush(rt.take_writes());
+        publisher.pass(&rt);
+        views.pass(&rt);
+    }
+    measure(&mut rt, &mut publisher, &mut views, "drain");
+    // Stopped with the clock stopped too: nothing moves at all.
+    rt.quick_fader(Some(0.0), Some(false)).unwrap();
+    for _ in 0..8 {
+        rt.tick(0.25).unwrap();
+        let _ = Runtime::flush(rt.take_writes());
+        publisher.pass(&rt);
+        views.pass(&rt);
+    }
+    measure(&mut rt, &mut publisher, &mut views, "idle");
+    // APK_PASS_COST_REALTIME_S: then run idle at the agent's own cadence (tick
+    // 250 ms, publish 1 s, views 5 s, sleeping between) and report the CPU it
+    // took, as `docker stats` would see it.
+    let rt_s = env("APK_PASS_COST_REALTIME_S", 0);
+    if rt_s > 0 {
+        let cpu = || -> f64 {
+            // utime + stime, fields 14 and 15 of /proc/self/stat, in clock ticks (100 Hz).
+            let st = std::fs::read_to_string("/proc/self/stat").unwrap_or_default();
+            let rest = st.rsplit(')').next().unwrap_or("");
+            let f: Vec<&str> = rest.split_whitespace().collect();
+            (f.get(11).and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0) + f.get(12).and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0)) / 100.0
+        };
+        let (start, c0) = (Instant::now(), cpu());
+        let (mut last, mut n) = (Instant::now(), 0u64);
+        while start.elapsed() < Duration::from_secs(rt_s) {
+            let now = Instant::now();
+            rt.tick(now.duration_since(last).as_secs_f64()).unwrap();
+            last = now;
+            for p in Runtime::flush(rt.take_writes()) {
+                let _ = std::fs::remove_file(p);
+            }
+            if n.is_multiple_of(4) {
+                publisher.pass(&rt);
+            }
+            if n.is_multiple_of(20) {
+                views.pass(&rt);
+            }
+            n += 1;
+            let spent = now.elapsed();
+            if spent < s.tick {
+                std::thread::sleep(s.tick - spent);
+            }
+        }
+        let wall = start.elapsed().as_secs_f64();
+        println!("idle at the agent's cadence: {:.1}% of one core over {wall:.0} s", (cpu() - c0) / wall * 100.0);
+    }
+    if std::env::var("APK_PASS_COST_PARTS").is_ok() {
+        let time = |label: &str, f: &mut dyn FnMut()| {
+            let t = Instant::now();
+            for _ in 0..n {
+                f();
+            }
+            println!("  part {label:<22} {:>9.0} µs", t.elapsed().as_secs_f64() * 1e6 / n as f64);
+        };
+        time("advertisements", &mut || drop(rt.advertisements()));
+        time("frame_docs", &mut || drop(Publisher::frame_docs(&rt)));
+        time("other documents", &mut || drop(Publisher::other_documents(&rt)));
+        time("documents", &mut || drop(Publisher::documents(&rt)));
+        time("view documents", &mut || drop(crate::views::documents(&rt)));
+        time("status_message", &mut || drop(rt.status_message()));
+        time("report", &mut || drop(crate::report::markdown(&rt)));
+        time("regions", &mut || drop(rt.regions()));
+        time("phone_book", &mut || drop(rt.phone_book()));
+        time("production_samples", &mut || drop(rt.production_samples()));
+        time("globe_trends", &mut || drop(crate::views::globe_trends(&rt)));
+        time("tap strips", &mut || drop(rt.tap_strips()));
+        time("analyzer list", &mut || drop(crate::analyzer::list(&rt.layout)));
+    }
+    let _ = std::fs::remove_dir_all(root);
+}
