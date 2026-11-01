@@ -21,3 +21,6 @@ COMPOSE_PROFILES=intercom docker compose -f 'PODS/POD.THICK/DISCOVERY.Engine/Doc
 
 Port 7879 must be free when it starts. If something else holds it, the caster logs
 `Ward-Beck port not opened` and runs without the wire, and `detail` says `Ward-Beck (off)`.
+
+## Releases
+- **Released `2.0.0`, tag `v2.0.0`** (2026-11-01, ROAD-3452, the owner's V2) — on `sdk-v2.0` (contracts 2.0.0); every manifest says 2.0.0; GitHub release `v2.0.0`.
