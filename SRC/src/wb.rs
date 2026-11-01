@@ -173,6 +173,9 @@ impl Hub {
             if text.trim().is_empty() {
                 continue;
             }
+            // TRAFFIC, counted for the loopback telemetry (ROAD-3478): one
+            // line a remote frame sent down the Ward-Beck port, parseable or not.
+            apk_plugin_runner::loopback::packet_received();
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             match Line::parse(&text) {
                 Ok(l) => st.inbox.push_back((id, l)),

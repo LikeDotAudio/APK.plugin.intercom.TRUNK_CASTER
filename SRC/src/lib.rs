@@ -186,6 +186,7 @@ pub fn run_trunk_caster_agent(mqtt_host: &str, mqtt_port: u16) {
         Err(why) => {
             // The compiled-in file is wrong: a build defect, said once, loudly.
             eprintln!("🛑 [TRUNK_CASTER] {why}");
+            apk_plugin_runner::loopback::fatal(format!("config.ini: {why}"));
             return;
         }
     };
@@ -195,6 +196,18 @@ pub fn run_trunk_caster_agent(mqtt_host: &str, mqtt_port: u16) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The manifest the binary compiles in parses, declares the loopback port
+    /// and lists every key of config.ini's [trunk_caster] as read (ROAD-3478).
+    #[test]
+    fn the_compiled_in_manifest_parses_and_reads_every_config_key() {
+        let manifest = apkaudio_contracts::embedded_manifest!().expect("agent.toml parses");
+        assert_eq!(manifest.name, "trunk_caster");
+        assert_eq!(manifest.telemetry_port, 8220);
+        let config = apk_plugin_runner::ini_to_json(include_str!("../config.ini"));
+        let keys: Vec<&str> = config["trunk_caster"].as_object().unwrap().keys().map(String::as_str).collect();
+        assert_eq!(manifest.unread_config_keys(keys), Some(0), "a [trunk_caster] key nothing reads");
+    }
 
     #[test]
     fn the_compiled_in_config_parses() {

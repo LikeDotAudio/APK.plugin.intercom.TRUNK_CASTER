@@ -521,6 +521,7 @@ pub fn run(s: &Settings, mqtt_host: &str, mqtt_port: u16) {
         Ok(rt) => rt,
         Err(why) => {
             eprintln!("🛑 [TRUNK_CASTER] {why}");
+            apk_plugin_runner::loopback::fatal(why);
             return;
         }
     };
@@ -596,7 +597,7 @@ pub fn run(s: &Settings, mqtt_host: &str, mqtt_port: u16) {
                             let mut rt = rt.lock().unwrap_or_else(|e| e.into_inner());
                             crate::command::answer(&mut rt, &p.payload)
                         };
-                        let _ = client.try_publish(result_topic.clone(), QoS::AtLeastOnce, false, answer.into_bytes());
+                        apk_plugin_runner::loopback::published(client.try_publish(result_topic.clone(), QoS::AtLeastOnce, false, answer.into_bytes()).is_ok());
                     }
                     Ok(rumqttc::Event::Incoming(rumqttc::Packet::Publish(p))) if p.payload.is_empty() => {
                         erased.lock().unwrap_or_else(|e| e.into_inner()).push(p.topic.clone());
@@ -651,7 +652,7 @@ pub fn run(s: &Settings, mqtt_host: &str, mqtt_port: u16) {
                 stale_topics(&heard, &Publisher::documents(&g), &crate::views::documents(&g))
             };
             for t in &stale {
-                let _ = client.try_publish(t.clone(), QoS::AtLeastOnce, true, Vec::new());
+                apk_plugin_runner::loopback::published(client.try_publish(t.clone(), QoS::AtLeastOnce, true, Vec::new()).is_ok());
             }
             if !stale.is_empty() {
                 eprintln!("🧹 [TRUNK_CASTER] {} retained document(s) on the broker are not this caster's state; erased", stale.len());
@@ -664,7 +665,7 @@ pub fn run(s: &Settings, mqtt_host: &str, mqtt_port: u16) {
                 publisher.pass(&g)
             };
             for (t, body, retain) in out {
-                let _ = client.try_publish(t, if retain { QoS::AtLeastOnce } else { QoS::AtMostOnce }, retain, body);
+                apk_plugin_runner::loopback::published(client.try_publish(t, if retain { QoS::AtLeastOnce } else { QoS::AtMostOnce }, retain, body).is_ok());
             }
         }
         if last_views.elapsed() >= s.views {
@@ -674,7 +675,7 @@ pub fn run(s: &Settings, mqtt_host: &str, mqtt_port: u16) {
                 views.pass(&g)
             };
             for (t, body, retain) in out {
-                let _ = client.try_publish(t, QoS::AtLeastOnce, retain, body);
+                apk_plugin_runner::loopback::published(client.try_publish(t, QoS::AtLeastOnce, retain, body).is_ok());
             }
         }
         if last_restate.elapsed() >= s.restate {
@@ -687,10 +688,10 @@ pub fn run(s: &Settings, mqtt_host: &str, mqtt_port: u16) {
                 .and_then(|r| r.publications())
                 .unwrap_or_default();
             for (t, payload, retain) in state {
-                let _ = client.try_publish(t, QoS::AtMostOnce, retain, payload);
+                apk_plugin_runner::loopback::published(client.try_publish(t, QoS::AtMostOnce, retain, payload).is_ok());
             }
             for (t, body, retain) in panel {
-                let _ = client.try_publish(t, QoS::AtMostOnce, retain, body);
+                apk_plugin_runner::loopback::published(client.try_publish(t, QoS::AtMostOnce, retain, body).is_ok());
             }
         }
         apk_plugin_runner::tick();

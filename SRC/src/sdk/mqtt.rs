@@ -103,6 +103,11 @@ impl Link {
                         }
                     }
                     Ok(rumqttc::Event::Incoming(rumqttc::Packet::Publish(p))) => {
+                        // TRAFFIC, counted for the loopback telemetry
+                        // (ROAD-3478): the bus is the trunk's wire, and this is
+                        // one message a remote frame sent (an ack batch, a
+                        // reject, a voice chunk — whatever the link subscribed).
+                        apk_plugin_runner::loopback::packet_received();
                         let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
                         st.received += 1;
                         st.inbox.push_back((p.topic.to_string(), String::from_utf8_lossy(&p.payload).into_owned()));
@@ -131,7 +136,8 @@ impl Link {
             return false;
         }
         let Some(c) = &self.client else { return false };
-        if c.try_publish(topic, rumqttc::QoS::AtMostOnce, false, payload.as_bytes().to_vec()).is_err() {
+        // Counted (ROAD-3478): a refusal is a publish_failure, not silence.
+        if !apk_plugin_runner::loopback::published(c.try_publish(topic, rumqttc::QoS::AtMostOnce, false, payload.as_bytes().to_vec()).is_ok()) {
             return false;
         }
         self.lock().published += 1;
