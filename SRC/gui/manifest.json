@@ -6,6 +6,9 @@
   "trunk_caster": {
     "tab": "9_Trunk_Caster",
     "tree": "7_Device_Consoles",
-    "device_path": "Caster/+"
+    "device_path": "Caster/+",
+    "bim": {
+      "part": "protocol/trunk-caster"
+    }
   }
 }
