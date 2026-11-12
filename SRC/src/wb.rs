@@ -300,7 +300,7 @@ impl Hub {
                     Err(why) => {
                         st.bad_acks += 1;
                         if st.bad_acks <= 20 || st.bad_acks.is_multiple_of(100) {
-                            eprintln!("remote {protocol}: ack batch refused (#{}) {why}", st.bad_acks);
+                            apk_plugin_runner::elog!(warn, "remote {protocol}: ack batch refused (#{}) {why}", st.bad_acks);
                         }
                     }
                 }
@@ -315,14 +315,14 @@ impl Hub {
                     Err(why) => {
                         st.bad_acks += 1;
                         if st.bad_acks <= 20 || st.bad_acks.is_multiple_of(100) {
-                            eprintln!("remote {frame}: ack batch refused (#{}) {why}", st.bad_acks);
+                            apk_plugin_runner::elog!(warn, "remote {frame}: ack batch refused (#{}) {why}", st.bad_acks);
                         }
                     }
                 },
                 "reject" => {
                     r.rejects += 1;
                     if r.rejects <= 20 || r.rejects % 100 == 0 {
-                        eprintln!("remote {frame} rejected (#{}) {payload}", r.rejects);
+                        apk_plugin_runner::elog!(warn, "remote {frame} rejected (#{}) {payload}", r.rejects);
                     }
                 }
                 _ => {}

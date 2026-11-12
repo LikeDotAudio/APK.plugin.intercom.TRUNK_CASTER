@@ -185,7 +185,7 @@ pub fn run_trunk_caster_agent(mqtt_host: &str, mqtt_port: u16) {
         Ok(s) => s,
         Err(why) => {
             // The compiled-in file is wrong: a build defect, said once, loudly.
-            eprintln!("🛑 [TRUNK_CASTER] {why}");
+            apk_plugin_runner::elog!(error, "🛑 [TRUNK_CASTER] {why}");
             apk_plugin_runner::loopback::fatal(format!("config.ini: {why}"));
             return;
         }

@@ -430,7 +430,7 @@ impl Runtime {
     pub fn flush((writes, deletes): (Vec<(PathBuf, String)>, Vec<PathBuf>)) -> Vec<PathBuf> {
         for (path, text) in writes {
             if let Err(e) = util::write_text(&path, &text) {
-                eprintln!("write {} failed: {e}", path.display());
+                apk_plugin_runner::elog!(error, "write {} failed: {e}", path.display());
             }
         }
         deletes

@@ -520,7 +520,7 @@ pub fn run(s: &Settings, mqtt_host: &str, mqtt_port: u16) {
     let mut rt = match boot(s) {
         Ok(rt) => rt,
         Err(why) => {
-            eprintln!("🛑 [TRUNK_CASTER] {why}");
+            apk_plugin_runner::elog!(error, "🛑 [TRUNK_CASTER] {why}");
             apk_plugin_runner::loopback::fatal(why);
             return;
         }
@@ -530,7 +530,7 @@ pub fn run(s: &Settings, mqtt_host: &str, mqtt_port: u16) {
         let addr = format!("{}:{port}", s.wb_bind);
         match rt.listen_wb(&addr) {
             Ok(()) => eprintln!("📞 [TRUNK_CASTER] Ward-Beck port open on {addr}"),
-            Err(e) => eprintln!("⚠️  [TRUNK_CASTER] Ward-Beck port not opened on {addr}: {e}"),
+            Err(e) => apk_plugin_runner::elog!(warn, "⚠️  [TRUNK_CASTER] Ward-Beck port not opened on {addr}: {e}"),
         }
         if s.mqtt_twin {
             rt.hub.attach_mqtt(&broker, &format!("apkaudio-trunk-caster-wb-{}", std::process::id()), s.batch, s.batch_max);
@@ -623,7 +623,7 @@ pub fn run(s: &Settings, mqtt_host: &str, mqtt_port: u16) {
         let writes = {
             let mut g = rt.lock().unwrap_or_else(|e| e.into_inner());
             if let Err(e) = g.tick(dt) {
-                eprintln!("⚠️  [TRUNK_CASTER] tick: {e}");
+                apk_plugin_runner::elog!(warn, "⚠️  [TRUNK_CASTER] tick: {e}");
             }
             g.take_writes()
         };
