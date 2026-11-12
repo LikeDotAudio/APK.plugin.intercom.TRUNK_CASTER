@@ -28,6 +28,10 @@ From this repository's own commits (the commit message is the record):
 
 - pin sdk-v2.4 (ROAD-3731: contracts 2.4.0 published) (`36d4b9c`)
 - ROAD-3731: error/warn prints go through apk_plugin_runner::elog! (8 lines) so they reach System/Log/<token>/<level> (`2d3f062`)
+- ROAD-3757: refresh the seed's RTS simulator from INTERCOM.Caster (rts_sim package) (`2219deb`)
+- ROAD-3757: split routing.rs into routing/{planner,connect,tests}.rs (`3c6b0f0`)
+- ROAD-3757: split sdk/types.rs into one file per family under sdk/types/ (`4af39ba`)
+- ROAD-3757: spread impl Runtime over runtime/, one file per part (`0a42672`)
 
 ## Releases
 - **Released `2.0.0`, tag `v2.0.0`** (2026-11-01, ROAD-3452, the owner's V2) — on `sdk-v2.0` (contracts 2.0.0); every manifest says 2.0.0; GitHub release `v2.0.0`.
