@@ -3,6 +3,12 @@
 //! daily reset ends) the current run is closed with its summary and a new
 //! one begins, so every metric belongs to the parameters that produced it.
 //! Runs live in `TRUNK-SIMULATOR/runs/<id>.json`; `runs.json` indexes them.
+//!
+//! CLEARED ON EVERY START (owner 2026-11-27): runs are simulation output, not
+//! real data, so nothing carries over from the last launch -- `start` empties
+//! `runs/` and `runs.json` before the boot run begins. While it runs, at most
+//! `RUN_FILES_KEEP` run files stay on disk: the daily reset at 60x closes a
+//! 3.7 MB run every 24 real minutes, which filled 272 MB in two days.
 
 use crate::routing::Counters;
 use crate::util;
@@ -15,6 +21,9 @@ use crate::sdk::{Fader, ProductionSummary, RunSummary, Sample, SimRun, WIRE_VERS
 
 const MAX_SAMPLES_PER_RUN: usize = 5000;
 const INDEX_KEEP: usize = 200;
+/// Run files (with samples) kept on disk; older closed runs keep only their
+/// summary line in `runs.json`.
+const RUN_FILES_KEEP: usize = 12;
 
 pub struct Recorder {
     pub current: SimRun,
@@ -27,9 +36,11 @@ pub struct Recorder {
 impl Recorder {
     pub fn start(layout: &Layout, fader: &Fader, counters: &Counters, sim_time: f64, frames: usize, sites: usize, reason: &str) -> Recorder {
         let runs_dir = layout.runs_dir();
+        // Cleared on run: last launch's runs are gone, not resumed.
+        let _ = fs::remove_dir_all(&runs_dir);
+        let _ = fs::remove_file(layout.runs_index());
         let _ = fs::create_dir_all(&runs_dir);
-        let mut index: VecDeque<SimRun> = util::read_json::<Vec<SimRun>>(&layout.runs_index()).unwrap_or_default().into_iter().collect();
-        index.truncate(INDEX_KEEP);
+        let index: VecDeque<SimRun> = VecDeque::new();
         let r = Recorder { current: Self::new_run(fader, sim_time, frames, sites, reason), counters_start: counters.clone(), index, runs_dir, index_path: layout.runs_index() };
         r.save_current();
         r
@@ -119,6 +130,11 @@ impl Recorder {
         indexed.samples.clear();
         self.index.push_front(indexed);
         self.index.truncate(INDEX_KEEP);
+        // The index is newest first and the current run is not in it, so the
+        // file of every indexed run past RUN_FILES_KEEP - 1 goes.
+        for old in self.index.iter().skip(RUN_FILES_KEEP.saturating_sub(1)) {
+            let _ = fs::remove_file(self.runs_dir.join(format!("{}.json", old.id)));
+        }
         let _ = util::write_json(&self.index_path, &self.index.iter().collect::<Vec<_>>());
         self.current = Self::new_run(fader, sim_time, frames, sites, reason);
         self.counters_start = counters.clone();
