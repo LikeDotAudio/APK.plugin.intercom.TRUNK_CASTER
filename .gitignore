@@ -2,3 +2,12 @@ target/
 __pycache__/
 # A standalone `cargo check` writes this; the image builds from the engine's lock (PLAN-3397.01).
 /SRC/Cargo.lock
+
+# Vendor material is not published. Keep your own copy here; it stays untracked.
+/SRC/data/seed/KNOWN PROTOCOLS/VENDOR/RTS/SNMP/Telex-ADAM-CAP.mib
+/SRC/data/seed/KNOWN PROTOCOLS/VENDOR/RTS/SNMP/Telex-Icom-MIB.mib
+/SRC/data/seed/KNOWN PROTOCOLS/VENDOR/RTS/SNMP/Telex-Icom-TC.mib
+/SRC/data/seed/KNOWN PROTOCOLS/VENDOR/RTS/SNMP/Telex-REG.mib
+/SRC/data/seed/KNOWN PROTOCOLS/VENDOR/RTS/SNMP/Telex-RVON-CAP.mib
+/SRC/data/seed/KNOWN PROTOCOLS/VENDOR/RTS/SNMP/Telex-RVON-MIB.mib
+/SRC/data/seed/KNOWN PROTOCOLS/VENDOR/RTS/SNMP/Telex-TM-CAP.mib
