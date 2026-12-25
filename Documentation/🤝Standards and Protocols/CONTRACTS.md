@@ -85,5 +85,15 @@ At each connect the caster subscribes to `trunk/` + `Frame/+`, `Device/Frame/+`,
 | `voices/voices.jsonl` and WAV files | one line for each new recording | `SRC/src/voices.rs:85-168` |
 | `apk-trunk_caster-simulate` output: `day-NNN.json`, `index.json` | replay days | `SRC/src/simulate.rs:114-130` |
 
+## Names in the source that are not contracts
+
+The source holds these names. Each one is not a contract, for the reason given.
+
+| Name | File and line | Why |
+|---|---|---|
+| `APK.audio/System/Protocols/trunk/View/Taps` | `SRC/src/plugin_tests.rs:197` | test value in unit test code: instance of pattern `APK.audio/System/Protocols/trunk/View/…` |
+| `APK.audio/System/Protocols/trunk/Site/nowhere` | `SRC/src/plugin_tests.rs:241` | test value in unit test code: instance of pattern `APK.audio/System/Protocols/trunk/Site/{slug}` |
+| `APK.audio/System/Protocols/trunk/Connection/c-from-an-earlier-run` | `SRC/src/plugin_tests.rs:252` | test value in unit test code: a document left by an earlier run, which the test expects the readback to erase (`Connection/+` is in the readback filters, `SRC/src/bus.rs:572`) |
+| `APK.audio/System/Protocols/trunk/View/Taps/berlin-01` | `SRC/src/views.rs:339` | test value in unit test code: instance of pattern `APK.audio/System/Protocols/trunk/View/…` |
 
 *Part of APK.audio. MIT Licence.*
