@@ -1,0 +1,60 @@
+# PLUGIN.TRUNK_CASTER contracts
+
+← [Standards and Protocols](INDEX.md) · [Wiki home](../README.md) · [Repo README](../../README.md)
+
+Every contract that this code keeps. The paths are under `SRC/`. The document shapes are in the `trunk` contract (`TRUNK.md`, repository `APK.contracts`).
+
+## MQTT topics (under `APK.audio/System/Protocols/`)
+
+| Topic | Direction | Retained | Content |
+|---|---|---|---|
+| `trunk/Frame/{frame}` | publish | yes | device, trunks, connections, crosspoints |
+| `trunk/Booking/{id}`, `trunk/Site/{slug}`, `trunk/Relay/{matrix}/{port}` | publish | yes | bookings, sites, relays |
+| `trunk/View/…` | publish | yes | status, report, regions, phone book, bandwidth, captures, presets, productions, taps, globe |
+| `trunk/Event/{kind}` | publish | no | crosspoint, GPIO, label, gain, relay |
+| `trunk/outgoing/command` | subscribe | retained is ignored | one command |
+| `trunk/incoming/result` | publish | no | the answer |
+| `trunk_sim/{protocol}/Frames/line`, `…/ack`, `…/reject`, `…/voice1`, `…/voice5` | both | no | the MQTT twin of the Ward-Beck line, and voices |
+
+Kept by `SRC/src/bus.rs:555`, `SRC/src/bus.rs:592`, `SRC/src/views.rs:133`.
+
+## Commands
+
+21 verbs: `connect`, `release`, `rename`, `book`, `cancel_booking`, `crosspoint_reset`, `crosspoint_settings`, `fader`, `fader_preset`, `fader_quick`, `clock`, `gain`, `taps_unity`, `relay_bind`, `relay_unbind`, `relay_event`, `gpio`, `panel_seek`, `capture_start`, `capture_stop`, `globe_config` (`SRC/src/command.rs:48`).
+
+## Ward-Beck line
+
+TCP `wb_port` 7879 on `wb_bind`. Frames and simulators send `CHECKIN`, `CLOSE` and `OPEN` lines; each line also goes to the MQTT twin (`SRC/src/lib.rs:25`).
+
+## Configuration (`config.ini`, `[trunk_caster]`)
+
+`state_dir`, `site` `HQ`, `frames_per_protocol` 10, `user_ports` 56, `casters` 8, `channels` 8, `tick_ms` 250, `wb_bind`, `wb_port`, `mqtt_twin`, `voices`, `batch_ms` 100, `batch_max` 200, `publish_ms` 1000, `views_ms` 5000, `restate_s` 30. An unknown key is refused (`SRC/src/lib.rs:120`). `APK_TRUNK_STATE_DIR` and `APK_TRUNK_SITE` win over the file.
+
+## Command line
+
+`apk-trunk_caster-simulate --days --first-day --every --tick-ms --root --out --fader` (`src/bin/apk-trunk_caster-simulate.rs`).
+
+## Files
+
+`data/protocols.json` (protocol table), `data/seed/` (manuals and start configuration, laid on the volume at start).
+
+## Shared runner contracts
+
+The binary is built on `apk-plugin-runner` (the `APK.plugin.SDK` repository). The runner keeps these contracts for this module. The file paths are those of the monorepo engine tree.
+
+| Contract | Value | Kept by |
+|---|---|---|
+| Broker | `MQTT_HOST`, `MQTT_PORT`, `APK_MQTT_USERNAME`, `APK_MQTT_PASSWORD` | `DISCOVERY.Engine/SRC/RUNNER/src/lib.rs:338`, `DISCOVERY.Engine/SRC/RUNNER/src/session.rs:27` |
+| Config, retained | `APK.audio/System/Protocols/trunk_caster/config` (`config.ini` as JSON), `/status` = `online`, `/host` on a broker that the bench owns | `DISCOVERY.Engine/SRC/RUNNER/src/wire.rs:181` |
+| Last will, retained | `APK.audio/System/Protocols/trunk_caster/incoming/state` = `unavailable` | `DISCOVERY.Engine/SRC/RUNNER/src/wire.rs:36` |
+| Tick | `APK.audio/System/Protocols/trunk_caster/incoming/telemetry` with `uptime_s`, `pid`, `last_tick_age_s` | `DISCOVERY.Engine/SRC/RUNNER/src/wire.rs:68` |
+| API description, retained | `APK.audio/System/Protocols/trunk_caster/incoming/api`; `APK.audio/System/Protocols/trunk_caster/outgoing/api_get` asks for it again | `DISCOVERY.Engine/SRC/RUNNER/src/api.rs:5` |
+| Self test | `APK.audio/System/Protocols/trunk_caster/outgoing/selftest` and `/outgoing/selftest_run`; the result comes back in `incoming/` | `DISCOVERY.Engine/SRC/RUNNER/src/wire.rs:337` |
+| Config override | `APK_PLUGIN_CONFIG` = a `config.ini` file that replaces the compiled-in one | `DISCOVERY.Engine/SRC/RUNNER/src/group.rs:34` |
+| Watchdog and stop | `APK_PLUGIN_STALL_SECS` (default 120), `APK_PLUGIN_DRAIN_SECS` (default 8), `APK_POD` | `DISCOVERY.Engine/SRC/RUNNER/src/lib.rs:370` |
+| Command line | no argument runs the agent; `--help` and `--version` print and exit | `DISCOVERY.Engine/SRC/RUNNER/src/lib.rs:365` |
+| Disable | `enabled = false`: the process idles and reports "disabled in config" | `DISCOVERY.Engine/SRC/RUNNER/src/lib.rs:434` |
+| Loopback telemetry | `GET /status` and `GET /telemetry` on `127.0.0.1:8220`; `APK_TELEMETRY_PORT` moves it, `0` turns it off | `agent.toml` `[telemetry]`, `DISCOVERY.Engine/SRC/RUNNER/src/loopback.rs:53` |
+| Device panels, retained | `APK.audio/System/Gui/Panels/<key>`, built from `gui/manifest.json` and its template | `DISCOVERY.Engine/SRC/RUNNER/src/panels.rs:92` |
+
+*Part of APK.audio. MIT Licence.*
