@@ -57,4 +57,33 @@ The binary is built on `apk-plugin-runner` (the `APK.plugin.SDK` repository). Th
 | Loopback telemetry | `GET /status` and `GET /telemetry` on `127.0.0.1:8220`; `APK_TELEMETRY_PORT` moves it, `0` turns it off | `agent.toml` `[telemetry]`, `DISCOVERY.Engine/SRC/RUNNER/src/loopback.rs:53` |
 | Device panels, retained | `APK.audio/System/Gui/Panels/<key>`, built from `gui/manifest.json` and its template | `DISCOVERY.Engine/SRC/RUNNER/src/panels.rs:92` |
 
+## Additions: readback, environment and state files
+
+### Retained-document readback (subscribed)
+
+At each connect the caster subscribes to `trunk/` + `Frame/+`, `Device/Frame/+`, `Trunk/+`, `Connection/+`, `Crosspoint/+`, `Booking/+`, `Site/+`, `Relay/+/+`, `View/#` (`SRC/src/bus.rs:571-586`). A document that it holds and another client erased is said again. A retained document that it does not hold is erased. `Device/Frame/+`, `Trunk/+`, `Connection/+` and `Crosspoint/+` are old families: nothing writes them now. It also publishes its agent state (`SRC/src/bus.rs:687`).
+
+### Environment variables
+
+| Variable | Use | Kept at |
+|---|---|---|
+| `APK_TRUNK_STATE_DIR`, `APK_TRUNK_SITE` | replace `state_dir` and `site` | `SRC/src/lib.rs:171-177` |
+| `TRUNK_VOICES_DIR` | folder of received voice recordings; default `TRUNK-USAGE…/voices` under the state folder | `SRC/src/runtime/boot.rs:46` |
+| `COMPUTERNAME`, else `HOSTNAME` | host name of the default relay configuration | `SRC/src/sdk/types/relay.rs:50` |
+| `USERNAME`, else `USER` | port labels of the 2x2 relay | `SRC/src/sdk/types/relay.rs:61` |
+| `APK_BUS_LOAD_S`, `APK_BUS_LOAD_WARM_S`, `APK_BUS_LOAD_HOUR`, `APK_PASS_COST_PARTS` | test only: the ignored load and cost measurements | `SRC/src/plugin_tests.rs:280-294`, `:673` |
+
+### State files (under `state_dir`)
+
+| File | Content | Kept at |
+|---|---|---|
+| `TRUNK-CROSS POINTS/`: `crosspoints.json`, `deltas.jsonl`, `settings.json`, `seeking.json`, `seeks/`, `gpio.jsonl`, `renames.jsonl`, `wardbeck.log`, `checkin.wb` | routing state and logs | `SRC/src/sdk/folders.rs:124-160` |
+| `TRUNK-GLOBAL/`: `sites.json`, `globe.json`, `regions.json`, `preferences.jsonl`, `trends.json` | globe and usage | `SRC/src/sdk/folders.rs` |
+| `TRUNK-RELAY/`: `relay.json`, `state.json`, `events.jsonl` | the relay on this computer | `SRC/src/sdk/folders.rs:108-112` |
+| `TRUNK-SIMULATOR/`: `fader.json`, `timeline.json`, `runs/` | simulator | `SRC/src/sdk/folders.rs` |
+| `bookings.json`, `state.json` in the usage folder; `labels.jsonl` in the users folder | bookings, usage, label events | `SRC/src/sdk/folders.rs:118-121` |
+| `voices/voices.jsonl` and WAV files | one line for each new recording | `SRC/src/voices.rs:85-168` |
+| `apk-trunk_caster-simulate` output: `day-NNN.json`, `index.json` | replay days | `SRC/src/simulate.rs:114-130` |
+
+
 *Part of APK.audio. MIT Licence.*
