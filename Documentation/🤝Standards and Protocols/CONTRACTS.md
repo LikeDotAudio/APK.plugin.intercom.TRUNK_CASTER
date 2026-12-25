@@ -68,7 +68,7 @@ At each connect the caster subscribes to `trunk/` + `Frame/+`, `Device/Frame/+`,
 | Variable | Use | Kept at |
 |---|---|---|
 | `APK_TRUNK_STATE_DIR`, `APK_TRUNK_SITE` | replace `state_dir` and `site` | `SRC/src/lib.rs:171-177` |
-| `TRUNK_VOICES_DIR` | folder of received voice recordings; default `TRUNK-USAGE…/voices` under the state folder | `SRC/src/runtime/boot.rs:46` |
+| `TRUNK_VOICES_DIR` | folder of received voice recordings; default `TRUNK-USAGE/voices` under the state folder | `SRC/src/runtime/boot.rs:46` |
 | `COMPUTERNAME`, else `HOSTNAME` | host name of the default relay configuration | `SRC/src/sdk/types/relay.rs:50` |
 | `USERNAME`, else `USER` | port labels of the 2x2 relay | `SRC/src/sdk/types/relay.rs:61` |
 | `APK_BUS_LOAD_S`, `APK_BUS_LOAD_WARM_S`, `APK_BUS_LOAD_HOUR`, `APK_PASS_COST_PARTS` | test only: the ignored load and cost measurements | `SRC/src/plugin_tests.rs:280-294`, `:673` |
@@ -81,7 +81,7 @@ At each connect the caster subscribes to `trunk/` + `Frame/+`, `Device/Frame/+`,
 | `TRUNK-GLOBAL/`: `sites.json`, `globe.json`, `regions.json`, `preferences.jsonl`, `trends.json` | globe and usage | `SRC/src/sdk/folders.rs` |
 | `TRUNK-RELAY/`: `relay.json`, `state.json`, `events.jsonl` | the relay on this computer | `SRC/src/sdk/folders.rs:108-112` |
 | `TRUNK-SIMULATOR/`: `fader.json`, `timeline.json`, `runs/` | simulator | `SRC/src/sdk/folders.rs` |
-| `bookings.json`, `state.json` in the usage folder; `labels.jsonl` in the users folder | bookings, usage, label events | `SRC/src/sdk/folders.rs:118-121` |
+| `TRUNK-USAGE/`: `bookings.json`, `state.json`; `TRUNK-USERS/labels.jsonl` | bookings, usage, label events | `SRC/src/sdk/folders.rs:118-121` |
 | `voices/voices.jsonl` and WAV files | one line for each new recording | `SRC/src/voices.rs:85-168` |
 | `apk-trunk_caster-simulate` output: `day-NNN.json`, `index.json` | replay days | `SRC/src/simulate.rs:114-130` |
 
